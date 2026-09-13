@@ -228,8 +228,7 @@ handle_info({event, solution, {partial, #{ solution_hash := SolutionH }}}, State
 	URL = State#state.url,
 	Headers = State#state.headers,
 	Payload = #{ event => solution_partial,
-		solution_hash => ar_util:encode(SolutionH),
-		source => Source },
+		solution_hash => ar_util:encode(SolutionH) },
 	call_webhook(URL, Headers, Payload, solution_partial),
 	{noreply, State};
 handle_info({event, solution, {accepted, #{ indep_hash := H, is_rebase := IsRebase }}}, State) ->
