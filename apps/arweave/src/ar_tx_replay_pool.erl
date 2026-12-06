@@ -68,7 +68,7 @@ verify_block_txs([TX | TXs],
                         Size
                 end,
             NewCount = C + 1,
-            AboveFork1_8 = Height >= ar_fork:height_1_8(),
+            AboveFork1_8 = Height >= arweave_lib_constants:height_1_8(),
             CountExceedsLimit = NewCount > ?BLOCK_TX_COUNT_LIMIT,
             SizeExceedsLimit = NewSize > ?BLOCK_TX_DATA_SIZE_LIMIT,
             case {AboveFork1_8, CountExceedsLimit, SizeExceedsLimit} of
@@ -113,9 +113,40 @@ verify_tx2(Args) ->
     case ar_tx:verify(TX, {Rate, PricePerGiBMinute, KryderPlusRateMultiplier, Denomination,
             RedenominationHeight, Height, FloatingWallets, Timestamp}, VerifySignature) of
         true ->
-            verify_anchor(TX, Height, FloatingWallets, BlockAnchors, RecentTXMap, Mempool);
+            case verify_ecdsa_tx_id(TX, Height, RecentTXMap, Mempool) of
+                valid ->
+                    verify_anchor(TX, Height, FloatingWallets, BlockAnchors,
+                            RecentTXMap, Mempool);
+                Invalid ->
+                    Invalid
+            end;
         false ->
             {invalid, tx_verification_failed}
+    end.
+
+%% @doc Reject an ECDSA transaction whose identifier is already in the mempool
+%% (earlier in the block), in the recent blocks, or in the ECDSA settled set at
+%% or below Height.
+verify_ecdsa_tx_id(TX, Height, RecentTXMap, Mempool) ->
+    case ar_tx:is_ecdsa_tx(TX) of
+        true ->
+            verify_ecdsa_tx_id2(TX#tx.id, Height, RecentTXMap, Mempool);
+        false ->
+            valid
+    end.
+
+verify_ecdsa_tx_id2(TXID, Height, RecentTXMap, Mempool) ->
+    case maps:is_key(TXID, Mempool) of
+        true ->
+            {invalid, tx_already_in_mempool};
+        false ->
+            case maps:is_key(TXID, RecentTXMap)
+                    orelse ar_ecdsa_settled:is_settled(TXID, Height) of
+                true ->
+                    {invalid, tx_already_in_weave};
+                false ->
+                    valid
+            end
     end.
 
 verify_anchor(TX, Height, FloatingWallets, BlockAnchors, RecentTXMap, Mempool) when
@@ -124,7 +155,7 @@ verify_anchor(TX, Height, FloatingWallets, BlockAnchors, RecentTXMap, Mempool) w
         is_list(BlockAnchors),
         is_map(RecentTXMap),
         is_map(Mempool) ->
-    ShouldContinue = case ar_fork:height_1_8() of
+    ShouldContinue = case arweave_lib_constants:height_1_8() of
         H when Height >= H ->
             %% Only verify after fork 1.8 otherwise it causes a soft fork
             %% since current nodes can accept blocks with a chain of last_tx

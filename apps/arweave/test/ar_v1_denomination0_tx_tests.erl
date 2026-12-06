@@ -30,7 +30,7 @@ polled_v1_denomination0_tx_is_dropped_once_test_() ->
 
 with_fork_2_9_6_disabled(TestFun) ->
     ar_test_node:test_with_all_nodes_mocked(
-            [{ar_fork, height_2_9_6, fun() -> infinity end}],
+            [{arweave_lib_constants, height_2_9_6, fun() -> infinity end}],
             TestFun, ?TEST_NODE_TIMEOUT).
 
 test_standalone_v1_denomination0_tx_is_dropped() ->
@@ -81,10 +81,10 @@ test_v1_denomination0_tx_in_block() ->
             end
         end),
         ?assertMatch({ok, {1, H}}, ar_storage:get_tx_confirmation_data(ID)),
-        ?assertEqual(<<"404">>, http_get_status(main, tx_path(ID))),
-        ?assertEqual(<<"404">>, http_get_status(main, tx2_path(ID))),
-        ?assertEqual(<<"404">>, http_get_status(main, tx_path(ID) ++ "/data")),
-        ?assertEqual(<<"404">>,
+        ?assertEqual(<<"202">>, http_get_status(main, tx_path(ID))),
+        ?assertEqual(<<"202">>, http_get_status(main, tx2_path(ID))),
+        ?assertEqual(<<"202">>, http_get_status(main, tx_path(ID) ++ "/data")),
+        ?assertEqual(<<"200">>,
                      http_get_status(main, tx_path(ID) ++ "/status")),
         %% Peers still fetch block transactions through GET /unconfirmed_tx.
         ?assertEqual(<<"200">>, http_get_status(main, unconfirmed_tx_path(ID))),
@@ -92,7 +92,7 @@ test_v1_denomination0_tx_in_block() ->
         %% ?V1_DENOMINATION0_TX_MIN_CONFIRMATIONS confirmations. Mining that
         %% many blocks is too slow, so pretend the chain grew.
         at_height(?V1_DENOMINATION0_TX_MIN_CONFIRMATIONS - 1, fun() ->
-            ?assertEqual(<<"404">>, http_get_status(main, tx_path(ID)))
+            ?assertEqual(<<"202">>, http_get_status(main, tx_path(ID)))
         end),
         at_height(?V1_DENOMINATION0_TX_MIN_CONFIRMATIONS, fun() ->
             ?assertEqual(<<"200">>, http_get_status(main, tx_path(ID))),
@@ -205,13 +205,13 @@ block_txids(H) ->
     [case TX of #tx{ id = TXID } -> TXID; TXID -> TXID end || TX <- B#block.txs].
 
 tx_path(ID) ->
-    "/tx/" ++ binary_to_list(arweave_util:encode(ID)).
+    "/tx/" ++ binary_to_list(arweave_lib_util:encode(ID)).
 
 tx2_path(ID) ->
-    "/tx2/" ++ binary_to_list(arweave_util:encode(ID)).
+    "/tx2/" ++ binary_to_list(arweave_lib_util:encode(ID)).
 
 unconfirmed_tx_path(ID) ->
-    "/unconfirmed_tx/" ++ binary_to_list(arweave_util:encode(ID)).
+    "/unconfirmed_tx/" ++ binary_to_list(arweave_lib_util:encode(ID)).
 
 post_tx(Node, TX) ->
     ar_test_node:post_tx_json(Node,

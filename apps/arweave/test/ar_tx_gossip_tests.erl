@@ -5,6 +5,29 @@
 -include_lib("arweave_config/include/arweave_config.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
+%% The initialized event that starts the polling loop at boot is not sent
+%% again, so a restarted poller has to start the loop itself.
+tx_poller_resumes_after_restart_test_() ->
+    {timeout, ?TEST_NODE_TIMEOUT, fun test_tx_poller_resumes_after_restart/0}.
+
+test_tx_poller_resumes_after_restart() ->
+    [B0] = ar_weave:init(),
+    ar_test_node:start(B0),
+    ok = ar_test_await:until(tx_poller_started, fun is_tx_poller_started/0),
+    PID = whereis(ar_tx_poller),
+    exit(PID, kill),
+    ok = ar_test_await:until(tx_poller_restarted,
+        fun() ->
+            PID2 = whereis(ar_tx_poller),
+            PID2 /= undefined andalso PID2 /= PID
+        end),
+    ?assert(is_tx_poller_started()).
+
+%% @doc Return whether the polling loop of ar_tx_poller is running, read from
+%% the started field of its state record.
+is_tx_poller_started() ->
+    element(5, sys:get_state(ar_tx_poller)).
+
 accepts_gossips_and_mines_test_() ->
     PrepareTestFor = fun(BuildTXSetFun, KeyType) ->
         fun() ->
@@ -141,8 +164,8 @@ accepts_gossips_and_mines(B0, TXFuns) ->
 polls_for_transactions_and_gossips_and_mines(B0, TXFuns) ->
     %% Like accepts_gossips_and_mines, but gossip is disabled so main must
     %% poll peer1 for the TXs before they are mined and the block accepted.
-    MainConfig = arweave_config:snapshot(),
-    PeerConfig = ar_test_node:remote_call(peer1, arweave_config, snapshot, []),
+    MainConfig = arweave_config:internal_snapshot(),
+    PeerConfig = ar_test_node:remote_call(peer1, arweave_config, internal_snapshot, []),
     try
         _ = ar_test_node:start(#{ b0 => B0,
                 config => #{ [gossip, tx, max_peers] => 0 } }),
@@ -184,16 +207,16 @@ polls_for_transactions_and_gossips_and_mines(B0, TXFuns) ->
             TXs
         )
     after
-        arweave_config:restore(MainConfig),
-        ar_test_node:remote_call(peer1, arweave_config, restore, [PeerConfig])
+        arweave_config:internal_restore(MainConfig),
+        ar_test_node:remote_call(peer1, arweave_config, internal_restore, [PeerConfig])
     end.
 
 keeps_txs_after_new_block(B0, FirstTXSetFuns, SecondTXSetFuns) ->
     %% main holds the first set (ungossiped) plus the second set; peer1 mines the
     %% second set into a block. After main accepts that block, the set difference
     %% stays in main's mempool and is mined into main's next block.
-    MainConfig = arweave_config:snapshot(),
-    PeerConfig = ar_test_node:remote_call(peer1, arweave_config, snapshot, []),
+    MainConfig = arweave_config:internal_snapshot(),
+    PeerConfig = ar_test_node:remote_call(peer1, arweave_config, internal_snapshot, []),
 
     try
         _ = ar_test_node:start(#{ b0 => B0,
@@ -236,6 +259,6 @@ keeps_txs_after_new_block(B0, FirstTXSetFuns, SecondTXSetFuns) ->
             lists:sort((ar_test_await:block_stored(hd(BI2)))#block.txs)
         )
     after
-        arweave_config:restore(MainConfig),
-        ar_test_node:remote_call(peer1, arweave_config, restore, [PeerConfig])
+        arweave_config:internal_restore(MainConfig),
+        ar_test_node:remote_call(peer1, arweave_config, internal_restore, [PeerConfig])
     end.

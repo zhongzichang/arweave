@@ -160,8 +160,8 @@ then
 	fi
 
 	export REL_VSN
-	export REL_PATH="${BUILD_DIR}/default/rel/${REL_NAME}/${REL_VSN}"
-	export REL_PATH_ALT="${BUILD_DIR}/default/rel/${REL_NAME}/releases/${REL_VSN}"
+	export REL_PATH="${BUILD_DIR}/${ARWEAVE_BUILD_TARGET:-default}/rel/${REL_NAME}/${REL_VSN}"
+	export REL_PATH_ALT="${BUILD_DIR}/${ARWEAVE_BUILD_TARGET:-default}/rel/${REL_NAME}/releases/${REL_VSN}"
 	if ! test -e ${REL_PATH}
 	then
 		echo "error: ${REL_PATH} does not exist" 1>&2
@@ -184,7 +184,9 @@ fi
 if [ -d "${RELEASE_ROOT_DIR}/releases/${REL_VSN}" ] && [ ! -L "${RELEASE_ROOT_DIR}/releases" ]; then
     export ROOTDIR="$RELEASE_ROOT_DIR"
 else
-    export ROOTDIR="${BUILD_DIR}/default/rel/${REL_NAME}"
+    # The rebar3 profile the release was built with: default, prod or
+    # testnet (`bin/arweave build` reads the same variable).
+    export ROOTDIR="${BUILD_DIR}/${ARWEAVE_BUILD_TARGET:-default}/rel/${REL_NAME}"
 fi
 
 export REL_DIR="${ROOTDIR}/releases/${REL_VSN}"
@@ -323,18 +325,18 @@ arweave_benchmark_help() {
 }
 
 arweave_benchmark_hash() {
-    ARWEAVE_OPTS="-run ar benchmark_hash"
-    ARGS=("$@")
+    ARWEAVE_OPTS="-run arweave_tools main"
+    ARGS=("benchmark" "hash" "$@")
 }
 
 arweave_benchmark_packing() {
-    ARWEAVE_OPTS="-run ar benchmark_packing"
-    ARGS=("$@")
+    ARWEAVE_OPTS="-run arweave_tools main"
+    ARGS=("benchmark" "packing" "$@")
 }
 
 arweave_benchmark_vdf() {
-    ARWEAVE_OPTS="-run ar benchmark_vdf"
-    ARGS=("$@")
+    ARWEAVE_OPTS="-run arweave_tools main"
+    ARGS=("benchmark" "vdf" "$@")
 }
 
 ######################################################################
@@ -398,8 +400,8 @@ arweave_wallet_create_ecdsa() {
 # Arweave Data Doctor Section
 ######################################################################
 arweave_doctor() {
-    ARWEAVE_OPTS="-run ar_data_doctor main"
-    ARGS=("$@")
+    ARWEAVE_OPTS="-run arweave_tools main"
+    ARGS=("doctor" "$@")
 }
 
 arweave_doctor_help() {
@@ -604,7 +606,7 @@ arweave_test_run() {
         TEST_PATH="$(./rebar3 as ${TEST_PROFILE} path)"
         
         ## TODO: Generate path for all apps -> Should we fetch this from somewhere?
-        APPS="arweave arweave_config arweave_limiter arweave_diagnostic"
+        APPS="arweave arweave_config arweave_limiter arweave_diagnostic arweave_sync arweave_storage"
 
 	PATH_ARGS=""
         for app in $APPS; do

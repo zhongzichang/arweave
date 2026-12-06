@@ -12,6 +12,7 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -include_lib("arweave_config/include/arweave_config.hrl").
+-include_lib("eunit/include/eunit.hrl").
 
 -define(NUMBER_OF_TRIES, 10).
 -define(WAIT_BETWEEN_TRIES, 30 * 1000).
@@ -194,7 +195,7 @@ handle_info({event, tx, {orphaned, TX}},
         #state{ listen_to_transaction_data_stream = true } = State) ->
     URL = State#state.url,
     Headers = State#state.headers,
-    Payload = #{ event => transaction_orphaned, txid => arweave_util:encode(TX#tx.id) },
+    Payload = #{ event => transaction_orphaned, txid => arweave_lib_util:encode(TX#tx.id) },
     call_webhook(URL, Headers, Payload, transaction_orphaned),
     Cache = State#state.tx_offset_cache,
     Cache2 = cache_remove_tx_offset_data(TX#tx.id, Cache),
@@ -226,7 +227,7 @@ handle_info({event, solution, {rejected, #{ solution_hash := SolutionH, reason :
     URL = State#state.url,
     Headers = State#state.headers,
     Payload = #{ event => solution_rejected,
-        solution_hash => arweave_util:encode(SolutionH),
+        solution_hash => arweave_lib_util:encode(SolutionH),
         reason => Reason,
         source => Source },
     call_webhook(URL, Headers, Payload, solution_rejected),
@@ -235,7 +236,7 @@ handle_info({event, solution, {stale, #{ solution_hash := SolutionH, source := S
     URL = State#state.url,
     Headers = State#state.headers,
     Payload = #{ event => solution_stale,
-        solution_hash => arweave_util:encode(SolutionH),
+        solution_hash => arweave_lib_util:encode(SolutionH),
         source => Source },
     call_webhook(URL, Headers, Payload, solution_stale),
     {noreply, State};
@@ -243,7 +244,7 @@ handle_info({event, solution, {partial, #{ solution_hash := SolutionH, source :=
     URL = State#state.url,
     Headers = State#state.headers,
     Payload = #{ event => solution_partial,
-        solution_hash => arweave_util:encode(SolutionH),
+        solution_hash => arweave_lib_util:encode(SolutionH),
         source => Source },
     call_webhook(URL, Headers, Payload, solution_partial),
     {noreply, State};
@@ -251,7 +252,7 @@ handle_info({event, solution, {accepted, #{ indep_hash := H, source := Source, i
     URL = State#state.url,
     Headers = State#state.headers,
     Payload = #{ event => solution_accepted,
-        indep_hash => arweave_util:encode(H),
+        indep_hash => arweave_lib_util:encode(H),
         source => Source,
         is_rebase => IsRebase },
     call_webhook(URL, Headers, Payload, solution_accepted),
@@ -260,7 +261,7 @@ handle_info({event, solution, {confirmed, #{ indep_hash := BH, confirmations := 
     URL = State#state.url,
     Headers = State#state.headers,
     Payload = #{ event => solution_confirmed,
-        indep_hash => arweave_util:encode(BH),
+        indep_hash => arweave_lib_util:encode(BH),
         confirmations => N },
     call_webhook(URL, Headers, Payload, solution_confirmed),
     {noreply, State};
@@ -268,7 +269,7 @@ handle_info({event, solution, {orphaned, #{ indep_hash := BH }}}, State) ->
     URL = State#state.url,
     Headers = State#state.headers,
     Payload = #{ event => solution_orphaned,
-        indep_hash => arweave_util:encode(BH) },
+        indep_hash => arweave_lib_util:encode(BH) },
     call_webhook(URL, Headers, Payload, solution_orphaned),
     {noreply, State};
 handle_info({event, solution, _}, State) ->
@@ -370,11 +371,11 @@ do_call_webhook(URL, Headers, Entity, Event, _N) ->
     ]),
     ok.
 
-entity_id(#block{ indep_hash = ID }) -> arweave_util:encode(ID);
-entity_id(#tx{ id = ID }) -> arweave_util:encode(ID);
-entity_id(#{ txid := TXID }) -> arweave_util:encode(TXID);
-entity_id(#{ indep_hash := H }) -> arweave_util:encode(H);
-entity_id(#{ solution_hash := H }) -> arweave_util:encode(H).
+entity_id(#block{ indep_hash = ID }) -> arweave_lib_util:encode(ID);
+entity_id(#tx{ id = ID }) -> arweave_lib_util:encode(ID);
+entity_id(#{ txid := TXID }) -> arweave_lib_util:encode(TXID);
+entity_id(#{ indep_hash := H }) -> arweave_lib_util:encode(H);
+entity_id(#{ solution_hash := H }) -> arweave_lib_util:encode(H).
 
 to_json(#block{} = Block) ->
     {JSONKVPairs} = ar_serialize:block_to_json_struct(Block),
@@ -404,7 +405,7 @@ handle_sync_record_add_range(Start, End, Module, State, N) when N < ?NUMBER_OF_T
                     {range_start, Start},
                     {range_end, End}]),
             timer:sleep(?WAIT_BETWEEN_TRIES),
-            handle_sync_record_add_range(Start, End, State, N + 1)
+            handle_sync_record_add_range(Start, End, Module, State, N + 1)
     end;
 handle_sync_record_add_range(Start, End, _Module, State, _N) ->
     ?LOG_WARNING([{event, gave_up_webhook_tx_offset_data_fetch},
@@ -472,8 +473,7 @@ cache_add_tx_offset_data([{TXID, Start, End} | Data], Cache) ->
         timestamp_txid = Set,
         end_offset_txid_start_offset = OffsetSet,
         txid_to_start_offset_end_offset = OffsetMap,
-        txid_to_status = StatusMap,
-        size = Size
+        txid_to_status = StatusMap
     } = Cache,
     Timestamp = erlang:monotonic_time(microsecond),
     Set2 =
@@ -500,7 +500,7 @@ cache_add_tx_offset_data([{TXID, Start, End} | Data], Cache) ->
                         {cached_tx_end_offset, End2},
                         {tx_start_offset, Start},
                         {tx_end_offset, End},
-                        {txid, arweave_util:encode(TXID)}]),
+                        {txid, arweave_lib_util:encode(TXID)}]),
                 maps:put(TXID, {Start, End}, OffsetMap)
         end,
     Cache2 = Cache#tx_offset_cache{
@@ -509,7 +509,8 @@ cache_add_tx_offset_data([{TXID, Start, End} | Data], Cache) ->
         end_offset_txid_start_offset = OffsetSet2,
         txid_to_start_offset_end_offset = OffsetMap2,
         txid_to_status = maps:remove(TXID, StatusMap),
-        size = Size + 1
+        %% A repeated transaction replaces its entry.
+        size = map_size(Map2)
     },
     Cache3 = maybe_remove_oldest(Cache2),
     cache_add_tx_offset_data(Data, Cache3).
@@ -528,10 +529,10 @@ check_offset_set_consistency2(Start, End, TXID, Iterator) ->
                     {check, end_offset_txid_start_offset},
                     {cached_tx_start_offset, Start2},
                     {cached_tx_end_offset, End2},
-                    {cached_txid, arweave_util:encode(TXID2)},
+                    {cached_txid, arweave_lib_util:encode(TXID2)},
                     {tx_start_offset, Start},
                     {tx_end_offset, End},
-                    {txid, arweave_util:encode(TXID)}]);
+                    {txid, arweave_lib_util:encode(TXID)}]);
         {_, Iterator2} ->
             check_offset_set_consistency2(Start, End, TXID, Iterator2)
     end.
@@ -614,7 +615,7 @@ maybe_call_transaction_data_synced_webhook(Start, End, TXID, MaybeModule, State)
                 URL = State#state.url,
                 Headers = State#state.headers,
                 Payload = #{ event => transaction_data_synced,
-                        txid => arweave_util:encode(TXID) },
+                        txid => arweave_lib_util:encode(TXID) },
                 call_webhook(URL, Headers, Payload, transaction_data_synced),
                 cache_mark_tx_data_synced(TXID, Cache);
             false ->
@@ -623,7 +624,7 @@ maybe_call_transaction_data_synced_webhook(Start, End, TXID, MaybeModule, State)
     State#state{ tx_offset_cache = Cache2 }.
 
 is_synced_by_storage_modules(Start, End, Module) ->
-    case ar_storage_module:get_cover(Start, End, Module) of
+    case arweave_storage:covering_ranges(Start, End, Module) of
         not_found ->
             false;
         Intervals ->
@@ -633,7 +634,14 @@ is_synced_by_storage_modules(Start, End, Module) ->
 is_synced_by_storage_modules([]) ->
     true;
 is_synced_by_storage_modules([{Start, End, StoreID} | Intervals]) ->
-    case ar_sync_record:get_next_unsynced_interval(Start, End, ar_data_sync, StoreID) of
+    case arweave_storage:get_next_interval(
+        unsynced,
+        Start,
+        End,
+        any_packing,
+        {ar_data_sync, byte},
+        StoreID
+    ) of
         not_found ->
             is_synced_by_storage_modules(Intervals);
         _I ->
@@ -676,9 +684,25 @@ process_removed_tx_data([{TXID, _Start, _End} | Data], State) ->
         false ->
             URL = State#state.url,
             Headers = State#state.headers,
-            Payload = #{ event => transaction_data_removed, txid => arweave_util:encode(TXID) },
+            Payload = #{ event => transaction_data_removed, txid => arweave_lib_util:encode(TXID) },
             call_webhook(URL, Headers, Payload, transaction_data_removed),
             Cache2 = cache_mark_tx_data_unsynced(TXID, Cache),
             State2 = State#state{ tx_offset_cache = Cache2 },
             process_removed_tx_data(Data, State2)
     end.
+
+%%%===================================================================
+%%% Tests.
+%%%===================================================================
+
+-ifdef(AR_TEST).
+
+repeated_tx_offset_counts_once_test() ->
+    TXID = << 1:256 >>,
+    Cache = cache_add_tx_offset_data([{TXID, 0, 10}], #tx_offset_cache{}),
+    Cache2 = cache_add_tx_offset_data([{TXID, 0, 10}], Cache),
+    ?assertEqual(1, Cache2#tx_offset_cache.size),
+    ?assertEqual(#{ TXID => {0, 10} },
+                 Cache2#tx_offset_cache.txid_to_start_offset_end_offset).
+
+-endif.

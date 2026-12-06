@@ -1,9 +1,8 @@
 -module(ar_tx_blacklist_tests).
 -test_peers([peer1]).
 
--export([init/2]).
-
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("arweave_storage/include/arweave_storage.hrl").
 
 -include_lib("arweave_config/include/arweave_config.hrl").
 
@@ -12,33 +11,13 @@
 -import(ar_test_node, [
         sign_v1_tx/2, random_v1_data/1]).
 
-init(Req, State) ->
-    SplitPath = ar_http_iface_server:split_path(cowboy_req:path(Req)),
-    handle(SplitPath, Req, State).
-
-handle([<<"empty">>], Req, State) ->
-    {ok, cowboy_req:reply(200, #{}, <<>>, Req), State};
-
-handle([<<"good">>], Req, State) ->
-    {ok, cowboy_req:reply(200, #{}, arweave_util:encode(hd(State)), Req), State};
-
-handle([<<"bad">>, <<"and">>, <<"good">>], Req, State) ->
-    Reply =
-        list_to_binary(
-            io_lib:format(
-                "~s\nbad base64url \n~s\n",
-                lists:map(fun arweave_util:encode/1, State)
-            )
-        ),
-    {ok, cowboy_req:reply(200, #{}, Reply, Req), State}.
-
 %% Mock the refresh interval on every peer and the local node via
 %% `test_with_all_nodes_mocked/3': the blacklist gen_server reads
 %% `?MODULE:refresh_interval_ms()' on its first `handle_cast', so the mock
 %% must be live before any node's arweave app starts.
 uses_blacklists_test_() ->
     ar_test_node:test_with_all_nodes_mocked(
-        [{ar_fork, height_2_9_6, fun() -> infinity end},
+        [{arweave_lib_constants, height_2_9_6, fun() -> infinity end},
          {ar_tx_blacklist, refresh_interval_ms, fun() -> 2000 end}],
         fun test_uses_blacklists/0,
         ?TEST_NODE_TIMEOUT
@@ -55,33 +34,30 @@ test_uses_blacklists() ->
         V1TX,
         GoodOffsets,
         BadOffsets,
-        DataTrees
+        DataTrees,
+        {BlocklistPort, BlocklistReservation, BlocklistRoutes}
     } = setup(),
     WhitelistFile = random_filename(),
     ok = file:write_file(WhitelistFile, <<>>),
     RewardAddr = ar_test_node:generate_address(main),
     StorageModules = blacklist_storage_modules(RewardAddr),
-    Config = arweave_config:snapshot(),
+    Config = arweave_config:internal_snapshot(),
     try
         ar_test_node:start(#{ b0 => B0, addr => RewardAddr,
             config => #{
                 [transactions, blocklist, files] =>
                     [list_to_binary(File) || File <- BlacklistFiles],
                 [transactions, allowlist, files] => [list_to_binary(WhitelistFile)],
-                [sync, jobs] => 10,
-                [transactions, blocklist, urls] => [
-                    %% Serves empty body.
-                    <<"http://localhost:1985/empty">>,
-                    %% Serves a valid TX ID (one from the BadTXIDs list).
-                    <<"http://localhost:1985/good">>,
-                    %% Serves some valid TX IDs (from the BadTXIDs list) and a line
-                    %% with invalid Base64URL.
-                    <<"http://localhost:1985/bad/and/good">>
-                ],
+                [transactions, blocklist, urls] =>
+                    blocklist_urls(BlocklistPort),
                 [features, pack_served_chunks] => true
             },
             [storage_modules] => ar_test_node:storage_module_configs(StorageModules)
         }),
+        %% The node boot restarts ranch, so the stub serving the blocklist
+        %% URLs goes up only now, on the port reserved in setup/0.
+        {ok, _, BlocklistRef, BlocklistTable} = ar_test_http_server:start(
+            BlocklistRoutes, #{ reservation => BlocklistReservation }),
         ar_test_node:connect_to_peer(peer1),
         BadV1TXIDs = [V1TX#tx.id],
         lists:foreach(
@@ -110,9 +86,9 @@ test_uses_blacklists() ->
         assert_does_not_accept_offsets(BadOffsets),
         %% Add a new transaction to the blacklist, add a blacklisted transaction to whitelist.
         ok = file:write_file(lists:nth(3, BlacklistFiles), <<>>),
-        ok = file:write_file(WhitelistFile, arweave_util:encode(lists:nth(2, BadTXIDs))),
+        ok = file:write_file(WhitelistFile, arweave_lib_util:encode(lists:nth(2, BadTXIDs))),
         ok = file:write_file(lists:nth(4, BlacklistFiles), io_lib:format("~s~n~s",
-                [arweave_util:encode(hd(GoodTXIDs)), arweave_util:encode(V1TX#tx.id)])),
+                [arweave_lib_util:encode(hd(GoodTXIDs)), arweave_lib_util:encode(V1TX#tx.id)])),
         [UnblacklistedOffsets, WhitelistOffsets | BadOffsets2] = BadOffsets,
         RestoredOffsets = [UnblacklistedOffsets, WhitelistOffsets] ++
                 [lists:nth(6, lists:reverse(BadOffsets))],
@@ -137,7 +113,7 @@ test_uses_blacklists() ->
         ar_test_node:mine(),
         {ok, [{_, WeaveSize, _} | _]} = ar_test_await:node_height(main, length(TXs) + 1),
         assert_present_offsets([[WeaveSize]]),
-        ok = file:write_file(lists:nth(3, BlacklistFiles), arweave_util:encode(TX#tx.id)),
+        ok = file:write_file(lists:nth(3, BlacklistFiles), arweave_lib_util:encode(TX#tx.id)),
         assert_removed_offsets([[WeaveSize]]),
         TX2 = sign_v1_tx(Wallet, #{ data => random_v1_data(2 * ?DATA_CHUNK_SIZE),
                 last_tx => ar_test_node:get_tx_anchor(peer1) }),
@@ -150,7 +126,8 @@ test_uses_blacklists() ->
         ar_test_node:connect_to_peer(peer1),
         {ok, [{_, WeaveSize2, _} | _]} = ar_test_await:node_height(main, length(TXs) + 2),
         assert_removed_offsets([[WeaveSize2]]),
-        assert_present_offsets([[WeaveSize]])
+        assert_present_offsets([[WeaveSize]]),
+        ok = ar_test_http_server:stop(BlocklistRef, BlocklistTable)
     after
         teardown(Config)
     end.
@@ -177,13 +154,8 @@ setup() ->
             ]),
     BadTXIDs2 = [lists:nth(5, TXIDs), lists:nth(7, TXIDs)], % The endpoint.
     BadTXIDs3 = [lists:nth(4, TXIDs), lists:nth(6, TXIDs)], % Ranges.
-    Routes = [{"/[...]", ar_tx_blacklist_tests, BadTXIDs2}],
-    {ok, _PID} =
-        ar_test_node:remote_call(peer1, cowboy, start_clear, [
-            ar_tx_blacklist_test_listener,
-            [{port, 1985}],
-            #{ env => #{ dispatch => cowboy_router:compile([{'_', Routes}]) } }
-        ]),
+    {BlocklistPort, BlocklistReservation} =
+        ar_test_http_server:reserve_port(),
     GoodTXIDs = TXIDs -- (BadTXIDs ++ BadTXIDs2 ++ BadTXIDs3),
     BadOffsets2 =
         lists:map(
@@ -221,8 +193,31 @@ setup() ->
         V1TX,
         GoodOffsets2,
         BadOffsets3,
-        DataTrees
+        DataTrees,
+        {BlocklistPort, BlocklistReservation, blocklist_routes(BadTXIDs2)}
     }.
+
+%% @doc Routes for the stub serving the blocklist URLs main polls.
+blocklist_routes(BadTXIDs) ->
+    Encoded = lists:map(fun arweave_lib_util:encode/1, BadTXIDs),
+    #{
+        %% Serves empty body.
+        {<<"GET">>, <<"/empty">>} => {200, #{}, <<>>},
+        %% Serves a valid TX ID (one from the BadTXIDs list).
+        {<<"GET">>, <<"/good">>} => {200, #{}, hd(Encoded)},
+        %% Serves some valid TX IDs (from the BadTXIDs list) and a line
+        %% with invalid Base64URL.
+        {<<"GET">>, <<"/bad/and/good">>} =>
+            {200, #{}, list_to_binary(
+                io_lib:format("~s\nbad base64url \n~s\n", Encoded))}
+    }.
+
+%% @doc The blocklist URLs served by the stub on Port; see blocklist_routes/1.
+blocklist_urls(Port) ->
+    Base = <<"http://localhost:", (integer_to_binary(Port))/binary>>,
+    [<<Base/binary, "/empty">>,
+     <<Base/binary, "/good">>,
+     <<Base/binary, "/bad/and/good">>].
 
 setup(Node) ->
     Wallet = {_, Pub} = ar_test_node:remote_call(Node, ar_wallet, new_keyfile, []),
@@ -265,12 +260,12 @@ create_files(BadTXIDs, [{Start1, End1}, {Start2, End2}, {Start3, End3}]) ->
     Files = [
         {random_filename(), <<>>},
         {random_filename(), <<"bad base64url ">>},
-        {random_filename(), arweave_util:encode(lists:nth(2, BadTXIDs))},
+        {random_filename(), arweave_lib_util:encode(lists:nth(2, BadTXIDs))},
         {random_filename(),
             list_to_binary(
                 io_lib:format(
                     "~s\nbad base64url \n~s\n~s\n~B,~B\n",
-                    lists:map(fun arweave_util:encode/1, BadTXIDs) ++ [Start1, End1]
+                    lists:map(fun arweave_lib_util:encode/1, BadTXIDs) ++ [Start1, End1]
                 )
             )},
         {random_filename(), list_to_binary(io_lib:format("~B,~B\n~B,~B",
@@ -291,13 +286,13 @@ random_filename() ->
     filename:join(DataDir,
         "ar-tx-blacklist-tests-transaction-blacklist-"
         ++
-        binary_to_list(arweave_util:encode(crypto:strong_rand_bytes(32)))).
+        binary_to_list(arweave_lib_util:encode(crypto:strong_rand_bytes(32)))).
 
 encode_chunk(Proof) ->
     ar_serialize:jsonify(#{
-        chunk => arweave_util:encode(maps:get(chunk, Proof)),
-        data_path => arweave_util:encode(maps:get(data_path, Proof)),
-        data_root => arweave_util:encode(maps:get(data_root, Proof)),
+        chunk => arweave_lib_util:encode(maps:get(chunk, Proof)),
+        data_path => arweave_lib_util:encode(maps:get(data_path, Proof)),
+        data_root => arweave_lib_util:encode(maps:get(data_root, Proof)),
         data_size => integer_to_binary(maps:get(data_size, Proof)),
         offset => integer_to_binary(maps:get(offset, Proof))
     }).
@@ -334,13 +329,13 @@ upload_data(TXs, DataTrees) ->
 
 assert_present_txs(GoodTXIDs) ->
     ?debugFmt("Waiting until these txids are stored: ~p.",
-            [[arweave_util:encode(TXID) || TXID <- GoodTXIDs]]),
+            [[arweave_lib_util:encode(TXID) || TXID <- GoodTXIDs]]),
     ok = ar_test_await:txs_stored(GoodTXIDs),
     ok = ar_test_await:txs_confirmation_data_stored(GoodTXIDs).
 
 assert_removed_txs(BadTXIDs) ->
     ?debugFmt("Waiting until these txids are removed: ~p.",
-            [[arweave_util:encode(TXID) || TXID <- BadTXIDs]]),
+            [[arweave_lib_util:encode(TXID) || TXID <- BadTXIDs]]),
     ok = ar_test_await:until(blacklist_removed_txs,
         fun() ->
             lists:all(
@@ -398,7 +393,7 @@ assert_removed_offsets(BadOffsets) ->
 
 assert_removed_chunks(StorageModules, BadOffsets) ->
     PaddedBadOffsets = lists:usort([
-        ar_block:get_chunk_padded_offset(BadOffset)
+        arweave_lib_constants:get_chunk_padded_offset(BadOffset)
         || BadOffset <- lists:flatten(BadOffsets)
     ]),
     CoveredOffsets = [
@@ -425,7 +420,8 @@ assert_removed_chunks(StorageModules, BadOffsets) ->
     ).
 
 storage_module_covers_offset(Module, Offset) ->
-    {Start, End} = ar_storage_module:module_range(Module),
+    #store_info{effective_range = {Start, End}} =
+        arweave_storage:store_info(Module),
     Start =< Offset andalso Offset < End.
 
 remaining_stored_offsets(StorageModules, PaddedBadOffsets) ->
@@ -435,9 +431,11 @@ remaining_stored_offsets(StorageModules, PaddedBadOffsets) ->
     ])).
 
 remaining_stored_offsets_for_module(Module, PaddedBadOffsets) ->
-    {Start, End} = ar_storage_module:module_range(Module),
-    StoreID = ar_storage_module:id(Module),
-    Chunks = ar_chunk_storage:get_range(Start, End - Start, StoreID),
+    #store_info{effective_range = {Start, End}} =
+        arweave_storage:store_info(Module),
+    #store_info{id = StoreID} =
+        arweave_storage:store_info(Module),
+    Chunks = arweave_storage:get_chunk_range(Start, End - Start, StoreID),
     ChunkOffsets = [Offset || {Offset, _Chunk} <- Chunks],
     [
         Offset
@@ -509,5 +507,4 @@ decode_chunk(EncodedProof) ->
     ).
 
 teardown(Config) ->
-    ok = ar_test_node:remote_call(peer1, cowboy, stop_listener, [ar_tx_blacklist_test_listener]),
-    arweave_config:restore(Config).
+    arweave_config:internal_restore(Config).

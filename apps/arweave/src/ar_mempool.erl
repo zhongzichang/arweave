@@ -3,7 +3,8 @@
 -include("ar.hrl").
 
 -export([reset/0, load_from_disk/0, add_tx/2, drop_txs/1, drop_txs/3,
-         get_map/0, get_all_txids/0, take_chunk/2, get_tx/1, is_known_tx/1, has_tx/1,
+         get_map/0, get_all_txids/0, take_chunk/2, get_tx/1, get_txs/1,
+         is_known_tx/1, has_tx/1,
          evict_tx_prefix/1,
          get_priority_set/0, get_last_tx_map/0, get_origin_tx_map/0,
          get_propagation_queue/0, del_from_propagation_queue/2]).
@@ -29,7 +30,7 @@ load_from_disk() ->
                                 true ->
                                     ?LOG_DEBUG([{event, dropped_deprecated_v1_tx},
                                                 {source, mempool_load},
-                                                {tx, arweave_util:encode(
+                                                {tx, arweave_lib_util:encode(
                                                         TX2#tx.id)}]),
                                     false;
                                 false -> {true, {TX2, St}}
@@ -101,7 +102,7 @@ add_tx(TX, Status) ->
         true ->
             ?LOG_DEBUG([{event, dropped_deprecated_v1_tx},
                         {source, mempool_add},
-                        {tx, arweave_util:encode(TX#tx.id)}]),
+                        {tx, arweave_lib_util:encode(TX#tx.id)}]),
             ok;
         false ->
             prometheus_histogram:observe_duration(
@@ -180,12 +181,16 @@ add_tx2(#tx{ id = TXID } = TX, Status) ->
 assert_same_tx(#tx{ format = 1 } = TX, #tx{ format = 1 } = TX) ->
     {TX, false};
 assert_same_tx(#tx{ format = 2, data = Data } = TX, #tx{ format = 2 } = TX2) ->
-    true = TX#tx{ data = <<>> } == TX2#tx{ data = <<>> },
-    case byte_size(Data) == 0 of
-        true ->
+    case TX#tx{ data = <<>> } == TX2#tx{ data = <<>> } of
+        true when byte_size(Data) == 0 ->
             {TX2, false};
+        true ->
+            {TX, true};
         false ->
-            {TX, true}
+            %% The identifier of an ECDSA transaction does not commit to the
+            %% whole header. Keep the header we have.
+            true = ar_tx:is_ecdsa_tx(TX2),
+            {TX2, false}
     end.
 
 drop_txs(DroppedTXs) ->
@@ -213,7 +218,9 @@ drop_txs2(DroppedTXs, RemoveTXPrefixes, DropFromDiskPool) ->
                            OriginTXMap, OriginSpentTotalMap};
                       {_, Status, Timestamp} ->
                           ets:delete(node_state, {tx, TXID}),
-                          case RemoveTXPrefixes of
+                          %% Do not report confirmed ECDSA transactions as
+                          %% known.
+                          case RemoveTXPrefixes orelse ar_tx:is_ecdsa_tx(TX) of
                               true ->
                                   ets:delete_object(tx_prefixes,
                                                     {ar_node_worker:tx_id_prefix(TXID), TXID});
@@ -274,20 +281,22 @@ get_all_txids() ->
       get_priority_set()
      ).
 
-take_chunk(Mempool, Size) ->
-    take_chunk(Mempool, Size, []).
-take_chunk(Mempool, 0, Taken) ->
-    {ok, Taken, Mempool};
+%% @doc Return {ok, TXs, Rest} where TXs are the first Size transactions
+%% among the given identifiers that are still in the mempool, in the given
+%% order, and Rest are the identifiers after them.
+take_chunk(TXIDs, Size) ->
+    take_chunk(TXIDs, Size, []).
+
+take_chunk(TXIDs, 0, Taken) ->
+    {ok, lists:reverse(Taken), TXIDs};
 take_chunk([], _Size, Taken) ->
-    {ok, Taken, []};
-take_chunk(Mempool, Size, Taken) ->
-    TXID = lists:last(Mempool),
-    RemainingMempool = lists:droplast(Mempool),
+    {ok, lists:reverse(Taken), []};
+take_chunk([TXID | TXIDs], Size, Taken) ->
     case get_tx(TXID) of
         not_found ->
-            take_chunk(RemainingMempool, Size, Taken);
+            take_chunk(TXIDs, Size, Taken);
         TX ->
-            take_chunk(RemainingMempool, Size - 1, [TX | Taken])
+            take_chunk(TXIDs, Size - 1, [TX | Taken])
     end.
 
 get_tx_metadata(TXID) ->
@@ -305,6 +314,17 @@ get_tx(TXID) ->
         {TX, _Status, _Timestamp} ->
             TX
     end.
+
+%% @doc Return the transactions in the mempool with the given identifiers.
+get_txs(TXIDs) ->
+    lists:filtermap(
+        fun(TXID) ->
+            case get_tx(TXID) of
+                not_found -> false;
+                TX -> {true, TX}
+            end
+        end,
+        TXIDs).
 
 is_known_tx(TXID) ->
     case ar_ignore_registry:member(TXID) of

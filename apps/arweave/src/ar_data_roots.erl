@@ -32,7 +32,11 @@
          id/2,
          index_key/3,
          get_block/1,
+         verify_stored_block/2,
+         verify_stored_blocks/4,
+         get_removed_block/2,
          validate_data_roots/4,
+         validate_data_roots/5,
          are_synced/2,
          are_synced/4,
          is_synced/2,
@@ -51,6 +55,16 @@
 -include("ar.hrl").
 -include("ar_data_sync.hrl").
 -include_lib("eunit/include/eunit.hrl").
+
+%% The prefix of the migrations index keys under which remove_block/3 keeps the
+%% removed entries of a block.
+-define(REMOVED_BLOCK_KEY_PREFIX, <<"data_root_verification_removed_block">>).
+%% Each store finishes its pending removal before starting another batch.
+-define(PENDING_REMOVAL_KEY, <<"data_root_verification_pending_removal">>).
+%% Hashed with a data root shorter than 32 bytes to get the key its entry is
+%% stored under. The preimage is at most 15 + 31 bytes long, so its hash cannot
+%% equal a Merkle root, the hash of a 64- or 96-byte preimage.
+-define(SHORT_DATA_ROOT_PREFIX, <<"short_data_root">>).
 
 -type data_root_entry() :: {DataRoot :: binary(), TXSize :: non_neg_integer(),
                             TXStartOffset :: non_neg_integer(), TXPath :: binary()}.
@@ -128,6 +142,8 @@ add_block_data_roots(SizeTaggedTXs, BlockStart, StoreID) ->
     end.
 
 %% @doc Build `{TXRoot, BlockSize, DataRootEntries}` for the given size-tagged txs.
+%% A transaction with a data root shorter than 32 bytes gets an entry too, under
+%% the data root entry_data_root/1 returns, so that the entries cover the block.
 build_block_data_root_entries(BlockStart, SizeTaggedTXs) ->
     SizeTaggedDataRoots = [{Root, Offset} || {{_, Root}, Offset} <- SizeTaggedTXs],
     {TXRoot, TXTree} = ar_merkle:generate_tree(SizeTaggedDataRoots),
@@ -136,14 +152,13 @@ build_block_data_root_entries(BlockStart, SizeTaggedTXs) ->
                                              Acc;
                                          ({{padding, _}, Offset}, {_, DataRootEntriesAcc}) ->
                                              {Offset, DataRootEntriesAcc};
-                                         ({{_, DataRoot}, Offset}, {_, DataRootEntriesAcc}) when byte_size(DataRoot) < 32 ->
-                                             {Offset, DataRootEntriesAcc};
                                          ({{_, DataRoot}, TXEndOffset}, {PrevOffset, DataRootEntriesAcc}) ->
                                              TXPath = ar_merkle:generate_path(TXRoot, TXEndOffset - 1, TXTree),
                                              TXOffset = BlockStart + PrevOffset,
                                              TXSize = TXEndOffset - PrevOffset,
                                              {TXEndOffset,
-                                              [{DataRoot, TXSize, TXOffset, TXPath} | DataRootEntriesAcc]}
+                                              [{entry_data_root(DataRoot), TXSize, TXOffset, TXPath}
+                                               | DataRootEntriesAcc]}
                                      end,
                                      {0, []},
                                      SizeTaggedTXs
@@ -182,40 +197,318 @@ get_block(Offset) ->
         true ->
             {error, not_found};
         false ->
-            {BlockStart, BlockEnd, TXRoot} = ar_block_index:get_block_bounds(Offset),
-            true = Offset >= BlockStart andalso Offset < BlockEnd,
-            case get_keys(BlockStart, ?DEFAULT_MODULE) of
+            case ar_block_index:get_block_bounds(Offset) of
                 not_found ->
                     {error, not_found};
-                {ok, Bin} ->
-                    {TXRoot2, BlockSize, DataRootIDs} = binary_to_term(Bin, [safe]),
-                    true = TXRoot2 == TXRoot,
-                    DataRootEntriesLists = sets:fold(
-                                             fun(<< DataRoot:32/binary, TXSize:?OFFSET_KEY_BITSIZE >>, Acc) ->
-                                                     %% List of lists is intended. We'll keep one result list per key and
-                                                     %% flatten once after the fold.
-                                                     [get_all_in_range(DataRoot, TXSize, BlockStart, BlockEnd,
-                                                                       ?DEFAULT_MODULE) | Acc]
-                                             end,
-                                             [],
-                                             DataRootIDs
-                                            ),
-                    DataRootEntries = lists:append(DataRootEntriesLists),
-                    SortedDataRootEntries = lists:sort(
-                                              fun({_DataRoot1, _TXSize1, TXStart1, _TXPath1},
-                                                  {_DataRoot2, _TXSize2, TXStart2, _TXPath2}) ->
-                                                      TXStart1 < TXStart2
-                                              end,
-                                              DataRootEntries
-                                             ),
-                    {ok, {TXRoot, BlockSize, SortedDataRootEntries}}
+                Bounds ->
+                    do_get_block(Offset, Bounds)
             end
+    end.
+
+do_get_block(Offset, {BlockStart, BlockEnd, TXRoot}) ->
+    true = Offset >= BlockStart andalso Offset < BlockEnd,
+    case get_keys(BlockStart, ?DEFAULT_MODULE) of
+        not_found ->
+            {error, not_found};
+        {ok, Bin} ->
+            {TXRoot2, BlockSize, DataRootIDs} = binary_to_term(Bin, [safe]),
+            true = TXRoot2 == TXRoot,
+            case get_block_entries(BlockStart, BlockEnd, DataRootIDs,
+                                   ?DEFAULT_MODULE) of
+                {ok, Entries} ->
+                    {ok, {TXRoot, BlockSize, Entries}};
+                Error ->
+                    Error
+            end
+    end.
+
+%% @doc Check the data root entries stored for the block starting at
+%% BlockStart against its transaction paths, the way validate_data_roots/4
+%% checks entries received from a peer. Return ok, not_found,
+%% {invalid, Reason} if the entries do not match, or {error, Reason} if they
+%% could not be read.
+verify_stored_block(BlockStart, StoreID) ->
+    maybe
+        {ok, Bin} ?= get_keys(BlockStart, StoreID),
+        {TXRoot, BlockSize, DataRootIDs} = binary_to_term(Bin, [safe]),
+        {ok, Entries} ?= get_block_entries(BlockStart, BlockStart + BlockSize,
+                                           DataRootIDs, StoreID),
+        case verify_data_root_entries(Entries, TXRoot, BlockStart, BlockSize,
+                                      0, 0) of
+            ok ->
+                ok;
+            {error, Reason} ->
+                {invalid, Reason}
+        end
+    end.
+
+%% @doc Check up to Count stored blocks starting at or after Cursor and
+%% before End with verify_stored_block/2. Remove the entries of the blocks
+%% whose sizes and start offsets do not match their transaction paths or which
+%% leave out a transaction (see verify_and_remove_stored_block/3), so that they
+%% are fetched or built again, and keep the entries of blocks that fail for
+%% another reason. Return {more | done, NextCursor, Checked,
+%% Mismatches}, where Mismatches lists {BlockStart, BlockEnd, Reason,
+%% removed | kept}, or {error, Reason} if no block could be checked.
+verify_stored_blocks(Cursor, _End, 0, _StoreID) ->
+    {more, Cursor, 0, []};
+verify_stored_blocks(Cursor, End, Count, StoreID) ->
+    case resume_block_removal(StoreID) of
+        none ->
+            verify_stored_blocks(Cursor, End, Count, StoreID, 0, []);
+        {ok, BlockStart, BlockEnd, Reason} ->
+            Mismatch = {BlockStart, BlockEnd, Reason, removed},
+            verify_stored_blocks(Cursor, End, Count, StoreID, 1, [Mismatch]);
+        {error, _} = Error ->
+            Error
+    end.
+
+verify_stored_blocks(Cursor, _End, Count, _StoreID, Checked, Mismatches)
+        when Checked == Count ->
+    {more, Cursor, Checked, lists:reverse(Mismatches)};
+verify_stored_blocks(Cursor, End, Count, StoreID, Checked, Mismatches) ->
+    case ar_kv:get_next(keys_db(StoreID), << Cursor:?OFFSET_KEY_BITSIZE >>) of
+        {ok, << BlockStart:?OFFSET_KEY_BITSIZE >>, _Bin}
+                when BlockStart >= End ->
+            {done, BlockStart, Checked, lists:reverse(Mismatches)};
+        none ->
+            {done, Cursor, Checked, lists:reverse(Mismatches)};
+        {ok, << BlockStart:?OFFSET_KEY_BITSIZE >>, Bin} ->
+            {_TXRoot, BlockSize, _DataRootIDs} = binary_to_term(Bin, [safe]),
+            BlockEnd = BlockStart + BlockSize,
+            case verify_and_remove_stored_block(BlockStart, BlockEnd,
+                                                StoreID) of
+                ok ->
+                    verify_stored_blocks(BlockStart + 1, End, Count, StoreID,
+                                         Checked + 1, Mismatches);
+                {Action, Reason} when Action == removed; Action == kept ->
+                    verify_stored_blocks(BlockStart + 1, End, Count, StoreID,
+                                         Checked + 1,
+                                         [{BlockStart, BlockEnd, Reason,
+                                           Action} | Mismatches]);
+                {error, _} = Error when Checked == 0 ->
+                    Error;
+                {error, _} ->
+                    %% Report the progress made so far. The next call starts
+                    %% at this block and returns the error.
+                    {more, BlockStart, Checked, lists:reverse(Mismatches)}
+            end;
+        {error, _} = Error when Checked == 0 ->
+            Error;
+        {error, _} ->
+            {more, Cursor, Checked, lists:reverse(Mismatches)}
+    end.
+
+%% @doc Remove the entries of the given stored block if their sizes and start
+%% offsets do not match its transaction paths or if they leave out a
+%% transaction, keeping a copy in the migrations index. Return ok,
+%% {removed, Reason}, {kept, Reason} or {error, Reason}.
+%%
+%% Peers could only make the node store entries whose sizes and start offsets
+%% disagree with otherwise valid paths (invalid_tx_start_offset). Entries
+%% leaving out a transaction (missing_tx_entry, or invalid_total_tx_size when
+%% it is the last one) are removed as well. Every other mismatch was already
+%% rejected when the entries were received, so entries failing for another
+%% reason are kept for an operator to look into.
+verify_and_remove_stored_block(BlockStart, BlockEnd, StoreID) ->
+    case verify_stored_block(BlockStart, StoreID) of
+        {invalid, Reason} when Reason == invalid_tx_start_offset;
+                Reason == missing_tx_entry;
+                Reason == invalid_total_tx_size ->
+            remove_block(BlockStart, BlockEnd, Reason, StoreID);
+        {invalid, Reason} ->
+            {kept, Reason};
+        {error, _} = Error ->
+            Error;
+        _ ->
+            ok
+    end.
+
+%% @doc Back up a block's entries and journal their removal before deleting them.
+remove_block(BlockStart, BlockEnd, Reason, StoreID) ->
+    maybe
+        {ok, Bin} ?= get_keys(BlockStart, StoreID),
+        {TXRoot, BlockSize, DataRootIDs} = binary_to_term(Bin, [safe]),
+        {ok, Entries} ?= get_block_entries(BlockStart, BlockEnd, DataRootIDs,
+                                           StoreID),
+        ok ?= ar_kv:put(ar_data_sync:migration_db(StoreID),
+                        removed_block_key(BlockStart),
+                        term_to_binary({TXRoot, BlockSize, Entries})),
+        Pending = {entries, BlockStart, BlockEnd, Reason, Bin},
+        ok ?= write_pending_removal(Pending, StoreID),
+        {ok, BlockStart, BlockEnd, Reason} ?= do_remove_block(Pending, StoreID),
+        {removed, Reason}
+    else
+        not_found ->
+            {error, not_found};
+        {error, _} = Error ->
+            Error
+    end.
+
+%% @doc Resume an interrupted removal from its saved entries and phase. Name
+%% the block in the error: verification cannot go on until the removal ends.
+resume_block_removal(StoreID) ->
+    case ar_kv:get(ar_data_sync:migration_db(StoreID), ?PENDING_REMOVAL_KEY) of
+        not_found ->
+            none;
+        {ok, Bin} ->
+            Pending = binary_to_term(Bin, [safe]),
+            case do_remove_block(Pending, StoreID) of
+                {error, Reason} ->
+                    {error, {pending_removal, element(2, Pending), Reason}};
+                Reply ->
+                    Reply
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% Earlier releases journaled removals without the reason. They only removed
+%% blocks for invalid_tx_start_offset.
+do_remove_block({Phase, BlockStart, BlockEnd, BlockKey}, StoreID) ->
+    do_remove_block({Phase, BlockStart, BlockEnd, invalid_tx_start_offset,
+                     BlockKey}, StoreID);
+do_remove_block({entries, BlockStart, BlockEnd, Reason, BlockKey}, StoreID) ->
+    maybe
+        {ok, Entries} ?= get_pending_entries(BlockStart, BlockEnd, BlockKey,
+                                             StoreID),
+        %% Keep the block key until every entry is gone so syncing skips it.
+        %% Use exact keys: a neighboring block's forged start may be in this
+        %% block's range, even though its proven end belongs to its own block.
+        ok ?= remove_entries(Entries, StoreID),
+        Pending = {block_key, BlockStart, BlockEnd, Reason, BlockKey},
+        ok ?= write_pending_removal(Pending, StoreID),
+        do_remove_block(Pending, StoreID)
+    end;
+do_remove_block({block_key, BlockStart, BlockEnd, Reason, BlockKey}, StoreID) ->
+    maybe
+        %% Once the key is deleted, syncing may store fresh entries. A retry
+        %% must not delete entries again. Preserve a changed block key too.
+        ok ?= remove_block_key(BlockStart, BlockKey, StoreID),
+        ok ?= ar_kv:delete(ar_data_sync:migration_db(StoreID),
+                           ?PENDING_REMOVAL_KEY),
+        {ok, BlockStart, BlockEnd, Reason}
+    end.
+
+%% @doc Return the entries of a pending removal from its backup, or read them
+%% again, restoring the backup, if it is gone and the journaled block key is
+%% still stored: the key lists the entries the removal started from.
+get_pending_entries(BlockStart, BlockEnd, BlockKey, StoreID) ->
+    case get_removed_block(BlockStart, StoreID) of
+        {ok, {_TXRoot, _BlockSize, Entries}} ->
+            {ok, Entries};
+        not_found ->
+            case get_keys(BlockStart, StoreID) of
+                {ok, BlockKey} ->
+                    restore_removal_backup(BlockStart, BlockEnd, BlockKey,
+                                           StoreID);
+                {error, _} = Error ->
+                    Error;
+                _ ->
+                    {error, missing_removal_backup}
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+restore_removal_backup(BlockStart, BlockEnd, BlockKey, StoreID) ->
+    {TXRoot, BlockSize, DataRootIDs} = binary_to_term(BlockKey, [safe]),
+    maybe
+        {ok, Entries} ?= get_block_entries(BlockStart, BlockEnd, DataRootIDs,
+                                           StoreID),
+        ok ?= ar_kv:put(ar_data_sync:migration_db(StoreID),
+                        removed_block_key(BlockStart),
+                        term_to_binary({TXRoot, BlockSize, Entries})),
+        {ok, Entries}
+    end.
+
+write_pending_removal(Pending, StoreID) ->
+    ar_kv:put(ar_data_sync:migration_db(StoreID), ?PENDING_REMOVAL_KEY,
+              term_to_binary(Pending)).
+
+remove_block_key(BlockStart, BlockKey, StoreID) ->
+    case get_keys(BlockStart, StoreID) of
+        {ok, BlockKey} ->
+            ar_kv:delete(keys_db(StoreID), << BlockStart:?OFFSET_KEY_BITSIZE >>);
+        {error, _} = Error ->
+            Error;
+        _ ->
+            ok
+    end.
+
+remove_entries([], _StoreID) ->
+    ok;
+remove_entries([{DataRoot, TXSize, TXStart, _TXPath} | Entries], StoreID) ->
+    case ar_kv:delete(index_db(StoreID),
+                      index_key(DataRoot, TXSize, TXStart)) of
+        ok ->
+            remove_entries(Entries, StoreID);
+        Error ->
+            Error
+    end.
+
+removed_block_key(BlockStart) ->
+    << ?REMOVED_BLOCK_KEY_PREFIX/binary, BlockStart:?OFFSET_KEY_BITSIZE >>.
+
+%% @doc Return the entries remove_block/3 copied for the block starting at
+%% BlockStart, as {ok, {TXRoot, BlockSize, Entries}}, or not_found.
+get_removed_block(BlockStart, StoreID) ->
+    case ar_kv:get(ar_data_sync:migration_db(StoreID),
+                   removed_block_key(BlockStart)) of
+        {ok, Bin} ->
+            {ok, binary_to_term(Bin, [safe])};
+        Reply ->
+            Reply
+    end.
+
+%% @doc Return the data root entries of the given IDs ending after BlockStart
+%% and at or before BlockEnd, sorted by their end offsets, or {error, Reason}
+%% if they could not be read. The end offsets, unlike the start offsets, are
+%% proven by the transaction paths, so entries stored by earlier releases with
+%% start offsets out of order or before the block are read too.
+get_block_entries(BlockStart, BlockEnd, DataRootIDs, StoreID) ->
+    Read = sets:fold(
+             fun(_DataRootID, {error, _} = Error) ->
+                     Error;
+                (<< DataRoot:32/binary, TXSize:?OFFSET_KEY_BITSIZE >>,
+                 {ok, Acc}) ->
+                     case read_entries_in_range(DataRoot, TXSize,
+                                                max(0, BlockStart - TXSize + 1),
+                                                BlockEnd - TXSize + 1,
+                                                StoreID) of
+                         {ok, Entries} ->
+                             {ok, Entries ++ Acc};
+                         Error ->
+                             Error
+                     end
+             end,
+             {ok, []},
+             DataRootIDs),
+    case Read of
+        {ok, Entries} ->
+            {ok, lists:sort(
+                   fun({_, TXSize1, TXStart1, _}, {_, TXSize2, TXStart2, _}) ->
+                           TXStart1 + TXSize1 < TXStart2 + TXSize2
+                   end,
+                   Entries)};
+        Error ->
+            Error
     end.
 
 %% @doc Validate the given data roots against the local block index.
 %% Also recompute the TXRoot from entries and verify Merkle paths.
 validate_data_roots(TXRoot, BlockSize, DataRootEntries, Offset) ->
-    {BlockStart, BlockEnd, ExpectedTXRoot} = ar_block_index:get_block_bounds(Offset),
+    case ar_block_index:get_block_bounds(Offset) of
+        not_found ->
+            {error, not_found};
+        Bounds ->
+            validate_data_roots(TXRoot, BlockSize, DataRootEntries, Offset,
+                Bounds)
+    end.
+
+%% @doc Validate the given data roots against the given block bounds.
+validate_data_roots(TXRoot, BlockSize, DataRootEntries, Offset,
+        {BlockStart, BlockEnd, ExpectedTXRoot}) ->
     maybe
         ok ?=
             case Offset >= BlockStart andalso Offset < BlockEnd of
@@ -438,9 +731,20 @@ remove(DataRootID, Start, End, StoreID) ->
     end.
 
 %% @doc Get all the matching data root tuples matching DataRoom in the provided range
-get_all_in_range(_DataRoot, _TXSize, Start, Cursor, _StoreID) when Cursor =< Start ->
-    [];
 get_all_in_range(DataRoot, TXSize, Start, Cursor, StoreID) ->
+    case read_entries_in_range(DataRoot, TXSize, Start, Cursor, StoreID) of
+        {ok, Entries} ->
+            Entries;
+        {error, _} ->
+            []
+    end.
+
+%% @doc Like get_all_in_range/5, but return {ok, Entries} or {error, Reason}
+%% instead of hiding a read error behind an empty list.
+read_entries_in_range(_DataRoot, _TXSize, Start, Cursor, _StoreID)
+        when Cursor =< Start ->
+    {ok, []};
+read_entries_in_range(DataRoot, TXSize, Start, Cursor, StoreID) ->
     StartIndexKey = index_key(DataRoot, TXSize, Start),
     EndIndexKey = index_key(DataRoot, TXSize, Cursor - 1),
     case ar_kv:get_range(index_db(StoreID), StartIndexKey, EndIndexKey) of
@@ -457,24 +761,24 @@ get_all_in_range(DataRoot, TXSize, Start, Cursor, StoreID) ->
                                 [],
                                 Range
                                ),
-            lists:sort(
-              fun({_DataRoot1, _TXSize1, TXStart1, _TXPath1},
-                  {_DataRoot2, _TXSize2, TXStart2, _TXPath2}) ->
-                      TXStart1 > TXStart2
-              end,
-              DataRootEntries
-             );
-        _ ->
-            []
+            {ok, lists:sort(
+                   fun({_DataRoot1, _TXSize1, TXStart1, _TXPath1},
+                       {_DataRoot2, _TXSize2, TXStart2, _TXPath2}) ->
+                           TXStart1 > TXStart2
+                   end,
+                   DataRootEntries
+                  )};
+        {error, _} = Error ->
+            Error
     end.
 
 %%%===================================================================
 %%% Private: Validation
 %%%===================================================================
 get_padded_size(TXSize, BlockStart) ->
-    case BlockStart >= ar_block:strict_data_split_threshold() of
+    case BlockStart >= arweave_lib_constants:strict_data_split_threshold() of
         true ->
-            ar_poa:get_padded_offset(TXSize, 0);
+            arweave_lib_constants:get_padded_offset(TXSize, 0);
         false ->
             TXSize
     end.
@@ -494,10 +798,12 @@ verify_data_root_entries([{DataRoot, TXSize, TXStartOffset, TXPath} | DataRootEn
         false ->
             {error, invalid_entry_merkle_label};
         true ->
-            case ar_merkle:validate_path(TXRoot, TXEndOffset - 1, BlockSize, TXPath) of
+            case validate_entry_path(TXRoot, TXEndOffset, BlockSize, TXPath) of
                 false ->
                     {error, invalid_tx_path};
-                {DataRoot, ExpectedTXStartOffset, TXEndOffset} ->
+                {DataRoot, ExpectedTXStartOffset, TXEndOffset}
+                        when TXStartOffset - BlockStart
+                            == ExpectedTXStartOffset ->
                     PaddedTXSize = get_padded_size(TXSize, BlockStart),
                     PaddedEndOffset = get_padded_size(TXEndOffset, BlockStart),
                     verify_data_root_entries(
@@ -508,10 +814,87 @@ verify_data_root_entries([{DataRoot, TXSize, TXStartOffset, TXPath} | DataRootEn
                       PaddedEndOffset,
                       Total + PaddedTXSize
                      );
+                {DataRoot, ExpectedTXStartOffset, TXEndOffset} ->
+                    %% The path proves where the transaction ends and, through
+                    %% the previous entry, where it starts. A size and start
+                    %% offset that only add up to the right end would index
+                    %% the transaction under the wrong size.
+                    {error, invalid_tx_start_offset};
+                {DataRoot, ProvenTXStartOffset, TXEndOffset}
+                        when ProvenTXStartOffset > ExpectedTXStartOffset ->
+                    %% The transaction starts after the end of the previous
+                    %% entry, so the entries of the transactions in between are
+                    %% missing.
+                    {error, missing_tx_entry};
                 _ ->
                     {error, invalid_tx_path}
             end
     end.
+
+%% @doc Validate the transaction path of an entry ending at TXEndOffset and
+%% return the proven {DataRoot, TXStartOffset, TXEndOffset}, with a data root
+%% shorter than 32 bytes replaced the way entry_data_root/1 replaces it, or
+%% false.
+validate_entry_path(TXRoot, TXEndOffset, BlockSize, TXPath) ->
+    Proven =
+        case ar_merkle:validate_path(TXRoot, TXEndOffset - 1, BlockSize,
+                                     TXPath) of
+            false ->
+                %% Clamp the offset the way ar_merkle:validate_path/4 does.
+                Dest = max(0, min(TXEndOffset - 1, BlockSize - 1)),
+                validate_short_leaf_path(TXRoot, Dest, 0, BlockSize, TXPath);
+            Result ->
+                Result
+        end,
+    case Proven of
+        false ->
+            false;
+        {DataRoot, TXStartOffset, TXEndOffset2} ->
+            {entry_data_root(DataRoot), TXStartOffset, TXEndOffset2}
+    end.
+
+%% @doc Validate a transaction path the way ar_merkle:validate_path/4 does,
+%% but only accept a leaf with data shorter than 32 bytes. ar_merkle expects
+%% 32-byte leaf data, so it cannot validate the path of a transaction with a
+%% shorter data root. A branch is 96 bytes long and a short leaf, data and
+%% offset, less than 64, so the remaining path is a leaf when it is shorter
+%% than a branch.
+validate_short_leaf_path(ID, Dest, LeftBound, RightBound,
+                         << L:?CHUNK_ID_HASH_SIZE/binary,
+                            R:?CHUNK_ID_HASH_SIZE/binary,
+                            Note:(?NOTE_SIZE * 8), Rest/binary >>)
+        when byte_size(Rest) >= ?NOTE_SIZE ->
+    case ar_merkle:get_branch_id(L, R, Note) of
+        ID when Dest < Note ->
+            validate_short_leaf_path(L, Dest, LeftBound, min(RightBound, Note),
+                                     Rest);
+        ID ->
+            validate_short_leaf_path(R, Dest, max(LeftBound, Note), RightBound,
+                                     Rest);
+        _ ->
+            false
+    end;
+validate_short_leaf_path(ID, _Dest, LeftBound, RightBound, Path)
+        when byte_size(Path) >= ?NOTE_SIZE,
+             byte_size(Path) < ?CHUNK_ID_HASH_SIZE + ?NOTE_SIZE ->
+    DataSize = byte_size(Path) - ?NOTE_SIZE,
+    << Data:DataSize/binary, EndOffset:(?NOTE_SIZE * 8) >> = Path,
+    case ar_merkle:get_leaf_id(Data, EndOffset) of
+        ID ->
+            {Data, LeftBound, max(min(RightBound, EndOffset), LeftBound + 1)};
+        _ ->
+            false
+    end;
+validate_short_leaf_path(_ID, _Dest, _LeftBound, _RightBound, _Path) ->
+    false.
+
+%% @doc Return the data root to store the entry of a transaction with the given
+%% data root under. The keys and the data roots served to peers are 32 bytes
+%% long, so a shorter data root is replaced by a hash no Merkle root can equal.
+entry_data_root(DataRoot) when byte_size(DataRoot) == 32 ->
+    DataRoot;
+entry_data_root(DataRoot) ->
+    crypto:hash(sha256, << ?SHORT_DATA_ROOT_PREFIX/binary, DataRoot/binary >>).
 
 %%%===================================================================
 %%% Private: Repair
@@ -559,22 +942,24 @@ shift_block_index(_TXRoot, _BlockStart, _WeaveSize, Height, ResyncBlocks, _BI) -
 %%% Public: Block lifecycle helpers.
 %%%===================================================================
 
-%% @doc If the block's data roots aren't already indexed for this StoreID,
-%% record them and update the per-tx offset/index. Idempotent.
+%% @doc Record the block's data roots unless this StoreID has them already, and
+%% update the per-tx offset/index. Idempotent.
 add_block(B, SizeTaggedTXs, StoreID) ->
     #block{ indep_hash = H, weave_size = WeaveSize, tx_root = TXRoot } = B,
     case ar_block_index:get_element_by_height(B#block.height) of
         {H, WeaveSize, TXRoot} ->
+            BlockStart = B#block.weave_size - B#block.block_size,
             case are_synced(B, StoreID) of
                 false ->
-                    BlockStart = B#block.weave_size - B#block.block_size,
-                    {ok, _} =
-                        add_block_data_roots(SizeTaggedTXs, BlockStart, StoreID),
-                    ok = update_tx_index(SizeTaggedTXs, BlockStart, StoreID),
-                    ok;
+                    {ok, _} = add_block_data_roots(
+                        SizeTaggedTXs, BlockStart, StoreID);
                 _ ->
                     ok
-            end;
+            end,
+            %% Data-roots syncing stores a block's data roots without its
+            %% transaction identifiers, so index the transactions even when
+            %% the data roots are there already.
+            ok = update_tx_index(SizeTaggedTXs, BlockStart, StoreID);
         _ ->
             ok
     end.
@@ -591,35 +976,44 @@ update_tx_index(SizeTaggedTXs, BlockStartOffset, StoreID) ->
           ({{TXID, _}, TXEndOffset}, PreviousOffset) ->
               AbsoluteEndOffset = BlockStartOffset + TXEndOffset,
               TXSize = TXEndOffset - PreviousOffset,
-              AbsoluteStartOffset = AbsoluteEndOffset - TXSize,
-              case ar_kv:put({tx_offset_index, StoreID},
-                             << AbsoluteStartOffset:?OFFSET_KEY_BITSIZE >>, TXID) of
-                  ok ->
-                      case ar_kv:put({tx_index, StoreID}, TXID,
-                                     term_to_binary({AbsoluteEndOffset, TXSize})) of
-                          ok ->
-                              ar_events:send(tx, {registered_offset, TXID, AbsoluteEndOffset,
-                                                  TXSize}),
-                              ar_tx_blacklist:notify_about_added_tx(TXID, AbsoluteEndOffset,
-                                                                    AbsoluteStartOffset),
-                              TXEndOffset;
-                          {error, Reason} ->
-                              ?LOG_ERROR([{event, failed_to_update_tx_index},
-                                          {reason, io_lib:format("~p", [Reason])},
-                                          {tx, arweave_util:encode(TXID)}]),
-                              TXEndOffset
-                      end;
-                  {error, Reason} ->
-                      ?LOG_ERROR([{event, failed_to_update_tx_offset_index},
-                                  {reason, io_lib:format("~p", [Reason])},
-                                  {tx, arweave_util:encode(TXID)}]),
-                      TXEndOffset
-              end
+              index_tx(TXID, AbsoluteEndOffset, TXSize, StoreID),
+              TXEndOffset
       end,
       0,
       SizeTaggedTXs
      ),
     ok.
+
+%% @doc Record the transaction's offsets and announce them, unless the
+%% transaction is indexed at these offsets already: its listeners heard about
+%% it then.
+index_tx(TXID, AbsoluteEndOffset, TXSize, StoreID) ->
+    Value = term_to_binary({AbsoluteEndOffset, TXSize}),
+    case ar_kv:get({tx_index, StoreID}, TXID) of
+        {ok, Value} ->
+            ok;
+        _ ->
+            AbsoluteStartOffset = AbsoluteEndOffset - TXSize,
+            OffsetKey = << AbsoluteStartOffset:?OFFSET_KEY_BITSIZE >>,
+            case ar_kv:put({tx_offset_index, StoreID}, OffsetKey, TXID) of
+                ok ->
+                    case ar_kv:put({tx_index, StoreID}, TXID, Value) of
+                        ok ->
+                            ar_events:send(tx, {registered_offset, TXID,
+                                                AbsoluteEndOffset, TXSize}),
+                            ar_tx_blacklist:notify_about_added_tx(TXID,
+                                AbsoluteEndOffset, AbsoluteStartOffset);
+                        {error, Reason} ->
+                            ?LOG_ERROR([{event, failed_to_update_tx_index},
+                                        {reason, io_lib:format("~p", [Reason])},
+                                        {tx, arweave_lib_util:encode(TXID)}])
+                    end;
+                {error, Reason} ->
+                    ?LOG_ERROR([{event, failed_to_update_tx_offset_index},
+                                {reason, io_lib:format("~p", [Reason])},
+                                {tx, arweave_lib_util:encode(TXID)}])
+            end
+    end.
 
 %% @doc Run the data_root_offset_index repair scan for the given block
 %% index and storage module. Removes tx_index ranges for any
@@ -797,6 +1191,452 @@ validate_data_roots_rejects_invalid_tx_path_test() ->
       end
      ).
 
+%% A size and start offset that keep the end offset the path proves, and the
+%% block total, but split the transactions differently.
+validate_data_roots_rejects_shifted_tx_start_offset_test() ->
+    BlockStart = 0,
+    Offset = 1,
+    {TXRoot, BlockSize, [{DataRoot1, 10, 0, TXPath1},
+            {DataRoot2, 20, 10, TXPath2}]} =
+        make_valid_data_root_entries(BlockStart, [10, 20]),
+    ShiftedEntries = [{DataRoot1, 5, 5, TXPath1}, {DataRoot2, 25, 5, TXPath2}],
+    with_mocked_block_bounds(
+      BlockStart,
+      BlockStart + BlockSize,
+      TXRoot,
+      fun() ->
+              ?assertEqual(
+                 {error, invalid_tx_start_offset},
+                 validate_data_roots(TXRoot, BlockSize, ShiftedEntries, Offset)
+                )
+      end
+     ).
+
+%% The data doctor's check of stored blocks accepts entries built from the
+%% block and reports entries stored with a shifted split.
+verify_stored_block_test_() ->
+    {timeout, 30, fun test_verify_stored_block/0}.
+
+test_verify_stored_block() ->
+    with_test_index_and_keys_db(
+      fun(StoreID) ->
+              {TXRoot, BlockSize, Entries} =
+                  make_valid_data_root_entries(0, [10, 20, 30]),
+              [{DataRoot1, 10, 0, TXPath1}, {DataRoot2, 20, 10, TXPath2},
+               {DataRoot3, 30, 30, TXPath3}] = Entries,
+              {ok, _} = store_block(0, BlockSize, TXRoot, Entries, StoreID),
+              ?assertEqual(ok, verify_stored_block(0, StoreID)),
+              %% The same block stored again at another offset, with the first
+              %% transaction shrunk and the last one grown by the same amount.
+              Start = 1000,
+              Shifted = fun(S) ->
+                  [{DataRoot1, 5, S + 5, TXPath1},
+                   {DataRoot2, 20, S + 10, TXPath2},
+                   {DataRoot3, 35, S + 25, TXPath3}]
+              end,
+              {ok, _} = store_block(Start, BlockSize, TXRoot, Shifted(Start),
+                                    StoreID),
+              ?assertEqual({invalid, invalid_tx_start_offset},
+                           verify_stored_block(Start, StoreID)),
+              ?assertEqual(not_found, verify_stored_block(2000, StoreID)),
+              %% Check the stored blocks one at a time, below the offset of a
+              %% third block, which is left unchecked.
+              {ok, _} = store_block(2000, BlockSize, TXRoot, Shifted(2000),
+                                    StoreID),
+              ?assertEqual({more, 1, 1, []},
+                           verify_stored_blocks(0, 2000, 1, StoreID)),
+              ?assertEqual({more, Start + 1, 1,
+                            [{Start, Start + BlockSize,
+                              invalid_tx_start_offset, removed}]},
+                           verify_stored_blocks(1, 2000, 1, StoreID)),
+              ?assertEqual({done, 2000, 0, []},
+                           verify_stored_blocks(Start + 1, 2000, 1, StoreID)),
+              %% The mismatching block is removed, with a copy kept in the
+              %% migrations index, and the others are kept.
+              ?assertEqual(ok, verify_stored_block(0, StoreID)),
+              ?assertEqual(not_found, verify_stored_block(Start, StoreID)),
+              ?assertEqual({ok, {TXRoot, BlockSize, Shifted(Start)}},
+                           get_removed_block(Start, StoreID)),
+              ?assertEqual(not_found, get_removed_block(0, StoreID)),
+              ?assertEqual({ok, []}, read_entries_in_range(DataRoot1, 5, Start,
+                                                          Start + BlockSize,
+                                                          StoreID)),
+              ?assertEqual({invalid, invalid_tx_start_offset},
+                           verify_stored_block(2000, StoreID)),
+              ?assertEqual({done, 2000 + 1, 1,
+                            [{2000, 2000 + BlockSize,
+                              invalid_tx_start_offset, removed}]},
+                           verify_stored_blocks(2000, 10000, 10, StoreID)),
+              %% Entries leaving out a transaction are removed.
+              Missing = [{DataRoot2, 20, 3000 + 10, TXPath2},
+                         {DataRoot3, 30, 3000 + 30, TXPath3}],
+              {ok, _} = store_block(3000, BlockSize, TXRoot, Missing, StoreID),
+              ?assertEqual({invalid, missing_tx_entry},
+                           verify_stored_block(3000, StoreID)),
+              ?assertMatch({done, _, 1, [{3000, _, missing_tx_entry, removed}]},
+                           verify_stored_blocks(3000, 10000, 10, StoreID)),
+              ?assertEqual(not_found, verify_stored_block(3000, StoreID)),
+              %% Entries failing for another reason, here a corrupted path,
+              %% are kept.
+              Corrupted = [{DataRoot1, 10, 4000, << TXPath1/binary, 0 >>},
+                           {DataRoot2, 20, 4000 + 10, TXPath2},
+                           {DataRoot3, 30, 4000 + 30, TXPath3}],
+              {ok, _} = store_block(4000, BlockSize, TXRoot, Corrupted,
+                                    StoreID),
+              ?assertMatch({done, _, 1, [{4000, _, invalid_tx_path, kept}]},
+                           verify_stored_blocks(4000, 10000, 10, StoreID)),
+              ?assertMatch({invalid, invalid_tx_path},
+                           verify_stored_block(4000, StoreID))
+      end).
+
+%% A transaction with a data root shorter than 32 bytes keeps its place in the
+%% entries under a hashed data root, wherever it is in the block.
+short_data_root_entries_test_() ->
+    {timeout, 30, fun test_short_data_root_entries/0}.
+
+test_short_data_root_entries() ->
+    with_test_index_and_keys_db(
+      fun(StoreID) ->
+              BlockStart = arweave_lib_constants:strict_data_split_threshold(),
+              Short = << 7 >>,
+              ShortKey = entry_data_root(Short),
+              ?assertEqual(32, byte_size(ShortKey)),
+              %% Two short data roots that would be equal if zero-padded to
+              %% 32 bytes get different keys.
+              ?assertNotEqual(ShortKey, entry_data_root(<< 7, 0 >>)),
+              %% A 31-byte prefix of a data root ending with a zero byte
+              %% does not take its key either.
+              Root = << 1:248, 0:8 >>,
+              ?assertNotEqual(Root, entry_data_root(binary:part(Root, 0, 31))),
+              Shift = fun(Entries, Start) ->
+                          [{DataRoot, Size, TXStart - BlockStart + Start, Path}
+                           || {DataRoot, Size, TXStart, Path} <- Entries]
+                      end,
+              lists:foreach(
+                fun(Position) ->
+                        {Before, After} = lists:split(Position - 1,
+                                                      [<< 1:256 >>, << 2:256 >>]),
+                        SizeTaggedTXs = short_root_size_tagged_txs(
+                                          Before ++ [Short] ++ After),
+                        {TXRoot, BlockSize, Reversed} =
+                            build_block_data_root_entries(BlockStart,
+                                                          SizeTaggedTXs),
+                        Entries = lists:reverse(Reversed),
+                        %% 3 one-byte transactions, each padded to a chunk.
+                        ?assertEqual(3 * ?DATA_CHUNK_SIZE, BlockSize),
+                        ?assertMatch({ShortKey, 1, _, _},
+                                     lists:nth(Position, Entries)),
+                        ?assertEqual(3, length(Entries)),
+                        ?assertEqual(ok,
+                                     verify_data_root_entries(
+                                       Entries, TXRoot, BlockStart, BlockSize,
+                                       0, 0)),
+                        %% The entries survive the trip to a peer.
+                        Block = {TXRoot, BlockSize, Entries},
+                        ?assertEqual({ok, Block},
+                                     ar_serialize:binary_to_data_roots(
+                                       ar_serialize:data_roots_to_binary(
+                                         Block))),
+                        %% A block per position, 10 block sizes apart.
+                        Start = BlockStart + Position * 10 * BlockSize,
+                        {ok, _} = store_block(Start, BlockSize, TXRoot,
+                                              Shift(Entries, Start), StoreID),
+                        ?assertEqual(ok, verify_stored_block(Start, StoreID)),
+                        %% The short data root itself is not accepted in
+                        %% place of its key.
+                        WithShort = [case DataRoot of
+                                         ShortKey -> {Short, Size, TXStart, Path};
+                                         _ -> Entry
+                                     end
+                                     || {DataRoot, Size, TXStart, Path} = Entry
+                                            <- Entries],
+                        ?assertEqual({error, invalid_tx_path},
+                                     verify_data_root_entries(
+                                       WithShort, TXRoot, BlockStart,
+                                       BlockSize, 0, 0)),
+                        %% The entries without the short data root fail and
+                        %% are removed when stored.
+                        WithoutShort = lists:delete(lists:nth(Position, Entries),
+                                                    Entries),
+                        Expected = case Position of
+                                       3 -> invalid_total_tx_size;
+                                       _ -> missing_tx_entry
+                                   end,
+                        ?assertEqual({error, Expected},
+                                     verify_data_root_entries(
+                                       WithoutShort, TXRoot, BlockStart,
+                                       BlockSize, 0, 0)),
+                        OldStart = Start + 5 * BlockSize,
+                        {ok, _} = store_block(OldStart, BlockSize, TXRoot,
+                                              Shift(WithoutShort, OldStart),
+                                              StoreID),
+                        ?assertMatch({done, _, 1,
+                                      [{OldStart, _, Expected, removed}]},
+                                     verify_stored_blocks(
+                                       OldStart, OldStart + BlockSize, 10,
+                                       StoreID)),
+                        ?assertEqual(not_found,
+                                     verify_stored_block(OldStart, StoreID))
+                end,
+                [1, 2, 3])
+      end).
+
+%% Shifted entries the old validation accepted, in the order they were sent,
+%% are removed even when their start offsets are out of transaction order or
+%% before the block.
+verify_stored_blocks_removes_unordered_shifted_entries_test_() ->
+    {timeout, 30,
+     fun test_verify_stored_blocks_removes_unordered_shifted_entries/0}.
+
+test_verify_stored_blocks_removes_unordered_shifted_entries() ->
+    with_test_index_and_keys_db(
+      fun(StoreID) ->
+              {TXRoot, BlockSize, Entries} =
+                  make_valid_data_root_entries(0, [10, 20, 30]),
+              [{DataRoot1, 10, 0, TXPath1}, {DataRoot2, 20, 10, TXPath2},
+               {DataRoot3, 30, 30, TXPath3}] = Entries,
+              %% The second transaction starts before the first one.
+              Unordered = fun(S) ->
+                  [{DataRoot1, 1, S + 9, TXPath1},
+                   {DataRoot2, 29, S + 1, TXPath2},
+                   {DataRoot3, 30, S + 30, TXPath3}]
+              end,
+              %% The first transaction starts before the block.
+              BeforeBlock = fun(S) ->
+                  [{DataRoot1, 15, S - 5, TXPath1},
+                   {DataRoot2, 15, S + 15, TXPath2},
+                   {DataRoot3, 30, S + 30, TXPath3}]
+              end,
+              lists:foreach(
+                fun({Start, Shifted}) ->
+                        ShiftedEntries = Shifted(Start),
+                        {ok, _} = store_block(Start, BlockSize, TXRoot,
+                                              ShiftedEntries, StoreID),
+                        ?assertEqual({invalid, invalid_tx_start_offset},
+                                     verify_stored_block(Start, StoreID)),
+                        ?assertEqual({done, Start + 1, 1,
+                                      [{Start, Start + BlockSize,
+                                        invalid_tx_start_offset, removed}]},
+                                     verify_stored_blocks(Start, Start + 1, 10,
+                                                          StoreID)),
+                        ?assertEqual(not_found,
+                                     verify_stored_block(Start, StoreID)),
+                        ?assertEqual([],
+                                     [Entry || {DataRoot, TXSize, TXStart, _}
+                                                   = Entry <- ShiftedEntries,
+                                               ar_kv:get(index_db(StoreID),
+                                                         index_key(DataRoot,
+                                                                   TXSize,
+                                                                   TXStart))
+                                                   /= not_found])
+                end,
+                [{1000, Unordered}, {2000, BeforeBlock}])
+      end).
+
+%% A removal that fails halfway is resumed before data roots syncing can retry.
+add_block_indexes_txs_of_synced_data_roots_test_() ->
+    {timeout, 30, fun test_add_block_indexes_txs_of_synced_data_roots/0}.
+
+%% @doc Data-roots syncing stores a block's data roots without its transactions,
+%% so adding the block afterwards still records them in the transaction index.
+test_add_block_indexes_txs_of_synced_data_roots() ->
+    with_test_index_and_keys_db(
+      fun(StoreID) ->
+              with_test_tx_index_dbs(StoreID, fun() ->
+                  Start = 1000,
+                  SizeTaggedTXs = [{{<< N:256 >>, << N:256 >>}, End}
+                                   || {N, End} <- [{1, 10}, {2, 30}, {3, 60}]],
+                  {TXRoot, BlockSize, Entries} =
+                      build_block_data_root_entries(Start, SizeTaggedTXs),
+                  {ok, _} = store_block(Start, BlockSize, TXRoot, Entries,
+                                        StoreID),
+                  H = << 0:384 >>,
+                  B = #block{ indep_hash = H, height = 1,
+                              weave_size = Start + BlockSize,
+                              block_size = BlockSize, tx_root = TXRoot },
+                  ar_test_util:run_with_mocked([
+                      {ar_block_index, get_element_by_height,
+                          fun(1) -> {H, Start + BlockSize, TXRoot} end},
+                      {ar_events, send, fun(_, _) -> ok end},
+                      {ar_tx_blacklist, notify_about_added_tx,
+                          fun(_, _, _) -> ok end}
+                  ], fun() ->
+                      ?assertEqual(true, are_synced(B, StoreID)),
+                      ok = add_block(B, SizeTaggedTXs, StoreID),
+                      lists:foreach(
+                        fun({TXID, End, Size}) ->
+                                ?assertEqual(
+                                   {ok, term_to_binary({Start + End, Size})},
+                                   ar_kv:get({tx_index, StoreID}, TXID))
+                        end,
+                        [{<< 1:256 >>, 10, 10}, {<< 2:256 >>, 30, 20},
+                         {<< 3:256 >>, 60, 30}])
+                  end)
+              end)
+      end).
+
+reindexing_a_block_notifies_once_test_() ->
+    {timeout, 30, fun test_reindexing_a_block_notifies_once/0}.
+
+%% @doc A block the tip already indexed is indexed again by header syncing; its
+%% transactions are announced once.
+test_reindexing_a_block_notifies_once() ->
+    with_test_index_and_keys_db(
+      fun(StoreID) ->
+              with_test_tx_index_dbs(StoreID, fun() ->
+                  Start = 1000,
+                  SizeTaggedTXs = [{{<< N:256 >>, << N:256 >>}, End}
+                                   || {N, End} <- [{1, 10}, {2, 30}, {3, 60}]],
+                  {TXRoot, BlockSize, _Entries} =
+                      build_block_data_root_entries(Start, SizeTaggedTXs),
+                  H = << 0:384 >>,
+                  B = #block{ indep_hash = H, height = 1,
+                              weave_size = Start + BlockSize,
+                              block_size = BlockSize, tx_root = TXRoot },
+                  ar_test_util:run_with_mocked([
+                      {ar_block_index, get_element_by_height,
+                          fun(1) -> {H, Start + BlockSize, TXRoot} end},
+                      {ar_events, send, fun(_, _) -> ok end},
+                      {ar_tx_blacklist, notify_about_added_tx,
+                          fun(_, _, _) -> ok end}
+                  ], fun() ->
+                      {ok, _} = add_block_data_roots(SizeTaggedTXs, Start,
+                                                     StoreID),
+                      ok = update_tx_index(SizeTaggedTXs, Start, StoreID),
+                      ok = add_block(B, SizeTaggedTXs, StoreID),
+                      %% One announcement for each of the three transactions.
+                      ?assertEqual(3, meck:num_calls(ar_events, send,
+                          [tx, {registered_offset, '_', '_', '_'}])),
+                      ?assertEqual(3, meck:num_calls(ar_tx_blacklist,
+                                                     notify_about_added_tx,
+                                                     '_'))
+                  end)
+              end)
+      end).
+
+verify_stored_blocks_failed_removal_resyncs_test_() ->
+    {timeout, 30, fun test_verify_stored_blocks_failed_removal_resyncs/0}.
+
+test_verify_stored_blocks_failed_removal_resyncs() ->
+    with_test_index_and_keys_db(
+      fun(StoreID) ->
+              {TXRoot, BlockSize, Entries} =
+                  make_valid_data_root_entries(0, [10, 20, 30]),
+              [{DataRoot1, 10, 0, TXPath1}, {DataRoot2, 20, 10, TXPath2},
+               {DataRoot3, 30, 30, TXPath3}] = Entries,
+              Start = 1000,
+              End = Start + BlockSize,
+              Shifted = [{DataRoot1, 5, Start + 5, TXPath1},
+                         {DataRoot2, 20, Start + 10, TXPath2},
+                         {DataRoot3, 35, Start + 25, TXPath3}],
+              {ok, _} = store_block(Start, BlockSize, TXRoot, Shifted, StoreID),
+              IndexDB = index_db(StoreID),
+              FailingKey = index_key(DataRoot2, 20, Start + 10),
+              Self = self(),
+              ok = meck:new(ar_kv, [passthrough]),
+              try
+                  meck:expect(ar_kv, delete,
+                      fun(DB, Key) when DB == IndexDB, Key == FailingKey ->
+                              Self ! {synced_while_removing,
+                                      are_synced(Start, End, TXRoot, StoreID)},
+                              {error, injected};
+                         (DB, Key) ->
+                              meck:passthrough([DB, Key])
+                      end),
+                  ?assertEqual({error, injected},
+                               verify_stored_blocks(Start, End, 10, StoreID))
+              after
+                  ok = meck:unload(ar_kv)
+              end,
+              %% The block key blocks syncing until the pending removal ends.
+              ?assertEqual({synced_while_removing, true},
+                           receive {synced_while_removing, _} = M -> M
+                           after 0 -> timeout end),
+              ?assertEqual(true, are_synced(Start, End, TXRoot, StoreID)),
+              ?assertEqual({ok, {TXRoot, BlockSize, Shifted}},
+                           get_removed_block(Start, StoreID)),
+              ?assertMatch({done, _, 1, [{Start, End, _, removed}]},
+                           verify_stored_blocks(Start, End, 10, StoreID)),
+              ?assertEqual(false, are_synced(Start, End, TXRoot, StoreID)),
+              ?assertEqual(not_found, get_entry(id(DataRoot3, 35), StoreID)),
+              Synced = [{DataRoot1, 10, Start, TXPath1},
+                        {DataRoot2, 20, Start + 10, TXPath2},
+                        {DataRoot3, 30, Start + 30, TXPath3}],
+              {ok, _} = store_block(Start, BlockSize, TXRoot, Synced, StoreID),
+              ?assertEqual(true, are_synced(Start, End, TXRoot, StoreID)),
+              ?assertEqual(ok, verify_stored_block(Start, StoreID))
+      end).
+
+%% A resumed removal reports the reason it started for.
+verify_stored_blocks_resumed_removal_reason_test_() ->
+    {timeout, 30, fun test_verify_stored_blocks_resumed_removal_reason/0}.
+
+test_verify_stored_blocks_resumed_removal_reason() ->
+    with_test_index_and_keys_db(
+      fun(StoreID) ->
+              {TXRoot, BlockSize, Entries} =
+                  make_valid_data_root_entries(0, [10, 20, 30]),
+              [{DataRoot1, 10, 0, TXPath1}, {DataRoot2, 20, 10, TXPath2},
+               {DataRoot3, 30, 30, TXPath3}] = Entries,
+              Start = 1000,
+              End = Start + BlockSize,
+              Missing = [{DataRoot2, 20, Start + 10, TXPath2},
+                         {DataRoot3, 30, Start + 30, TXPath3}],
+              {ok, _} = store_block(Start, BlockSize, TXRoot, Missing, StoreID),
+              IndexDB = index_db(StoreID),
+              FailingKey = index_key(DataRoot3, 30, Start + 30),
+              ok = meck:new(ar_kv, [passthrough]),
+              try
+                  meck:expect(ar_kv, delete,
+                      fun(DB, Key) when DB == IndexDB, Key == FailingKey ->
+                              {error, injected};
+                         (DB, Key) ->
+                              meck:passthrough([DB, Key])
+                      end),
+                  ?assertEqual({error, injected},
+                               verify_stored_blocks(Start, End, 10, StoreID))
+              after
+                  ok = meck:unload(ar_kv)
+              end,
+              ?assertMatch({done, _, 1, [{Start, End, missing_tx_entry,
+                                          removed}]},
+                           verify_stored_blocks(Start, End, 10, StoreID)),
+              %% A removal journaled without the reason.
+              Start2 = 2000,
+              End2 = Start2 + BlockSize,
+              Shifted = [{DataRoot1, 5, Start2 + 5, TXPath1},
+                         {DataRoot2, 20, Start2 + 10, TXPath2},
+                         {DataRoot3, 35, Start2 + 25, TXPath3}],
+              {ok, _} = store_block(Start2, BlockSize, TXRoot, Shifted,
+                                    StoreID),
+              {ok, BlockKey} = get_keys(Start2, StoreID),
+              ok = write_pending_removal({entries, Start2, End2, BlockKey},
+                                         StoreID),
+              ?assertMatch({done, _, 1, [{Start2, End2,
+                                          invalid_tx_start_offset, removed}]},
+                           verify_stored_blocks(Start2, End2, 10, StoreID)),
+              ?assertEqual(not_found, verify_stored_block(Start2, StoreID))
+      end).
+
+%% Above the strict data split threshold every transaction is padded to whole
+%% chunks, so an entry can be shortened within its last chunk without changing
+%% the padded total. Only the start offset check rejects it.
+verify_padded_entries_test() ->
+    BlockStart = arweave_lib_constants:strict_data_split_threshold(),
+    {TXRoot, BlockSize, Entries} =
+        make_padded_data_root_entries(BlockStart, [1000, 2000, 0, 300000]),
+    ?assertEqual(4 * ?DATA_CHUNK_SIZE, BlockSize),
+    ?assertMatch([{_, 1000, BlockStart, _},
+                  {_, 2000, _, _},
+                  {_, 300000, _, _}], Entries),
+    ?assertEqual(ok, verify_data_root_entries(Entries, TXRoot, BlockStart,
+                                              BlockSize, 0, 0)),
+    [{DataRoot1, 1000, Start1, TXPath1} | Rest] = Entries,
+    Shortened = [{DataRoot1, 999, Start1 + 1, TXPath1} | Rest],
+    ?assertEqual({error, invalid_tx_start_offset},
+                 verify_data_root_entries(Shortened, TXRoot, BlockStart,
+                                          BlockSize, 0, 0)).
+
 validate_data_roots_rejects_invalid_zero_tx_size_test() ->
     BlockStart = 0,
     Offset = 1,
@@ -864,6 +1704,56 @@ with_test_index_db(Fun) ->
         ok = ar_kv:test_destroy(DBName)
     end.
 
+with_test_index_and_keys_db(Fun) ->
+    with_test_index_db(
+      fun(StoreID) ->
+              {ar_data_roots_test, Unique} = StoreID,
+              KeysDBName = "ar_data_roots_test_keys_" ++ Unique,
+              MigrationDBName = "ar_data_roots_test_migrations_" ++ Unique,
+              ok = ar_kv:test_destroy(KeysDBName),
+              ok = ar_kv:test_destroy(MigrationDBName),
+              ok = ar_kv:open(#{
+                     path => filename:join(ar_kv:test_db_path(), KeysDBName),
+                     name => keys_db(StoreID) }),
+              ok = ar_kv:open(#{
+                     path => filename:join(ar_kv:test_db_path(),
+                                           MigrationDBName),
+                     name => ar_data_sync:migration_db(StoreID) }),
+              try
+                  Fun(StoreID)
+              after
+                  _ = ar_kv:test_close(keys_db(StoreID)),
+                  _ = ar_kv:test_close(ar_data_sync:migration_db(StoreID)),
+                  ok = ar_kv:test_destroy(KeysDBName),
+                  ok = ar_kv:test_destroy(MigrationDBName)
+              end
+      end).
+
+%% @doc Run Fun with the transaction index databases of StoreID open.
+with_test_tx_index_dbs(StoreID, Fun) ->
+    {ar_data_roots_test, Unique} = StoreID,
+    Names = [{"ar_data_roots_test_tx_index_" ++ Unique, {tx_index, StoreID}},
+             {"ar_data_roots_test_tx_offset_index_" ++ Unique,
+              {tx_offset_index, StoreID}}],
+    lists:foreach(
+      fun({DBName, Name}) ->
+              ok = ar_kv:test_destroy(DBName),
+              ok = ar_kv:open(#{
+                     path => filename:join(ar_kv:test_db_path(), DBName),
+                     name => Name })
+      end,
+      Names),
+    try
+        Fun()
+    after
+        lists:foreach(
+          fun({DBName, Name}) ->
+                  _ = ar_kv:test_close(Name),
+                  ok = ar_kv:test_destroy(DBName)
+          end,
+          Names)
+    end.
+
 ensure_test_kv_started() ->
     case ar_kv_sup:start_link() of
         {ok, _} ->
@@ -876,17 +1766,45 @@ put_test_tx(StoreID, DataRoot, TXSize, TXStartOffset, TXPath) ->
     ar_kv:put(index_db(StoreID), index_key(DataRoot, TXSize, TXStartOffset), TXPath).
 
 with_mocked_block_bounds(BlockStart, BlockEnd, TXRoot, Fun) ->
-    meck:new(ar_block_index, [passthrough]),
-    meck:expect(
-      ar_block_index,
-      get_block_bounds,
-      fun(_) -> {BlockStart, BlockEnd, TXRoot} end
-     ),
-    try
-        Fun()
-    after
-        ok = meck:unload(ar_block_index)
-    end.
+    ar_test_util:run_with_mocked([
+        {ar_block_index, get_block_bounds,
+            fun(_) -> {BlockStart, BlockEnd, TXRoot} end}
+    ], Fun).
+
+%% @doc Build the data root entries of a block placed after the 2.5 fork, where
+%% each transaction is followed by a padding leaf up to the next chunk
+%% boundary, the way ar_block:generate_size_tagged_list_from_txs/2 builds it.
+make_padded_data_root_entries(BlockStart, TXSizes) ->
+    {SizeTaggedTXs, _} =
+        lists:foldl(
+          fun(0, {Acc, End}) ->
+                  {[{{dummy, << End:256 >>}, End} | Acc], End};
+             (TXSize, {Acc, Start}) ->
+                  End = Start + TXSize,
+                  PaddedEnd = arweave_lib_constants:get_padded_offset(End, 0),
+                  {[{{padding, ?PADDING_NODE_DATA_ROOT}, PaddedEnd},
+                    {{dummy, << End:256 >>}, End} | Acc], PaddedEnd}
+          end,
+          {[], 0},
+          TXSizes),
+    {TXRoot, BlockSize, Entries} =
+        build_block_data_root_entries(BlockStart, lists:reverse(SizeTaggedTXs)),
+    {TXRoot, BlockSize, lists:reverse(Entries)}.
+
+%% @doc Build the size-tagged list of a block above the strict data split
+%% threshold with a one-byte transaction for each of the given data roots.
+short_root_size_tagged_txs(DataRoots) ->
+    {SizeTaggedTXs, _} =
+        lists:foldl(
+          fun(DataRoot, {Acc, Start}) ->
+                  End = Start + 1,
+                  PaddedEnd = arweave_lib_constants:get_padded_offset(End, 0),
+                  {[{{padding, ?PADDING_NODE_DATA_ROOT}, PaddedEnd},
+                    {{dummy, DataRoot}, End} | Acc], PaddedEnd}
+          end,
+          {[], 0},
+          DataRoots),
+    lists:reverse(SizeTaggedTXs).
 
 make_valid_data_root_entries(BlockStart, TXSizes) ->
     SizeTaggedTXs =

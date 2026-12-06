@@ -34,6 +34,7 @@
 %%% See ar_patricia_tree_ets for the tree structure and why a patricia trie, and ar_diff_dag for
 %%% the sink-and-diffs graph.
 -module(ar_account_tree).
+-test_category([fast]).
 
 -export([start_link/1, get/1, get/2, get_wallet_list_chunk/2, get_balance/1, get_balance/2, get_last_tx/1,
          apply_block/2, add_wallets/4, set_current/3, get_size/0]).
@@ -45,6 +46,10 @@
 
 -include_lib("arweave/include/ar.hrl").
 -include_lib("arweave/include/ar_wallets.hrl").
+
+-ifdef(AR_TEST).
+-include_lib("eunit/include/eunit.hrl").
+-endif.
 
 %%%===================================================================
 %%% Public interface.
@@ -217,9 +222,9 @@ handle_cast(init, State) ->
         undefined ->
             Peers = proplists:get_value(from_peers, Args),
             B =
-                case length(Blocks) >= ar_block:get_consensus_window_size() of
+                case length(Blocks) >= arweave_lib_constants:get_consensus_window_size() of
                     true ->
-                        lists:nth(ar_block:get_consensus_window_size(), Blocks);
+                        lists:nth(arweave_lib_constants:get_consensus_window_size(), Blocks);
                     false ->
                         lists:last(Blocks)
                 end,
@@ -260,10 +265,12 @@ load_local_account_tree(Blocks, SearchDepth, CustomDir, Tid) ->
 load_local_account_tree(_Blocks, Skipped, Skipped, _CustomDir, _Tid) ->
     not_found;
 load_local_account_tree(Blocks, SearchDepth, Skipped, CustomDir, Tid) ->
+    %% With a consensus window of blocks left, the deepest one is the last:
+    %% skipping it would leave fewer recent blocks than the window.
     {IsLast, B} =
-        case length(Blocks) >= ar_block:get_consensus_window_size() of
+        case length(Blocks) > arweave_lib_constants:get_consensus_window_size() of
             true ->
-                {false, lists:nth(ar_block:get_consensus_window_size(), Blocks)};
+                {false, lists:nth(arweave_lib_constants:get_consensus_window_size(), Blocks)};
             false ->
                 {true, lists:last(Blocks)}
         end,
@@ -289,7 +296,7 @@ load_local_account_tree(Blocks, SearchDepth, Skipped, CustomDir, Tid) ->
 %% follows the window one hop at a time. The caller streams the base tree accounts into
 %% the ETS table before this runs.
 initialize_state(Blocks, State) ->
-    InitialDepth = ar_block:get_consensus_window_size(),
+    InitialDepth = arweave_lib_constants:get_consensus_window_size(),
     Window = lists:reverse(lists:sublist(Blocks, InitialDepth)),
     [BaseB | RestB] = Window,
     Tid = maps:get(tid, State),
@@ -423,7 +430,7 @@ apply_block_validate(B, PrevB, Args, Tid) ->
           B#block.debt_supply == DebtSupply2,
           B#block.kryder_plus_rate_multiplier_latch == KryderPlusRateMultiplierLatch,
           B#block.kryder_plus_rate_multiplier == KryderPlusRateMultiplier,
-          B#block.height >= ar_fork:height_2_6()} of
+          B#block.height >= arweave_lib_constants:height_2_6()} of
         {false, _, _, _, _, _} ->
             {error, invalid_reward_pool};
         {true, false, _, _, _, true} ->
@@ -454,7 +461,7 @@ finalize_apply_block({error, _} = Error, _B, _PrevRootHash, State) ->
 
 add_wallets(State, RootHash, Wallets, Height, Denomination) ->
     Tid = maps:get(tid, State),
-    true = Height >= ar_fork:height_2_2(),
+    true = Height >= arweave_lib_constants:height_2_2(),
     RootHash2 = with_snapshot(Tid,
         fun() ->
             _ = move_sink_to(State, RootHash, add_wallets),
@@ -469,7 +476,7 @@ set_current(State, RootHash, Height, PruneDepth) ->
     State1 = move_sink_to(State, RootHash, set_current),
     Tid = maps:get(tid, State1),
     {RootHash, _, _} = compute_hash(Tid, #{ sink => ar_storage }),
-    true = Height >= ar_fork:height_2_2(),
+    true = Height >= arweave_lib_constants:height_2_2(),
     arweave_metrics:gauge_set(wallet_list_size, ar_patricia_tree_ets:size(Tid)),
     State1#{ dag := ar_diff_dag:filter(maps:get(dag, State1), PruneDepth) }.
 
@@ -683,3 +690,47 @@ maybe_add_node(DAG, UpdatedRootHash, RootHash, Wallets, Metadata) ->
         false ->
             ar_diff_dag:add_node(DAG, UpdatedRootHash, RootHash, Wallets, Metadata)
     end.
+
+%%%===================================================================
+%%% Tests.
+%%%===================================================================
+
+-ifdef(AR_TEST).
+
+load_local_account_tree_test_() ->
+    ar_test_util:with_mocked(
+        [{ar_storage, fold_wallet_list, fun fold_deepest_wallet_list/4}],
+        fun test_load_local_account_tree/0).
+
+test_load_local_account_tree() ->
+    Window = arweave_lib_constants:get_consensus_window_size(),
+    %% The 2 * Window recent blocks the node reads on startup, the tip first.
+    Blocks = [#block{ height = Height, wallet_list = << Height:384 >> }
+            || Height <- lists:seq(2 * Window - 1, 0, -1)],
+    Tid = ar_patricia_tree_ets:new(),
+    %% Only the deepest block has a stored tree, so the search skips the
+    %% Window blocks above the last Window blocks.
+    erlang:put(wallet_list_read_failures, 0),
+    ?assertEqual(Window,
+            load_local_account_tree(Blocks, 2 * Window, not_set, Tid)),
+    %% Retrying the read with one block fewer would leave Window - 1 blocks.
+    erlang:put(wallet_list_read_failures, 1),
+    ?assertEqual(not_found,
+            load_local_account_tree(Blocks, 2 * Window, not_set, Tid)),
+    ets:delete(Tid).
+
+%% @doc Stream the stored tree of the block at height 0 only, after failing as
+%% many reads of it as the wallet_list_read_failures key of the process
+%% dictionary says.
+fold_deepest_wallet_list(<< 0:384 >>, _Fun, Acc, _CustomDir) ->
+    case erlang:get(wallet_list_read_failures) of
+        0 ->
+            {ok, Acc};
+        N ->
+            erlang:put(wallet_list_read_failures, N - 1),
+            not_found
+    end;
+fold_deepest_wallet_list(_ID, _Fun, _Acc, _CustomDir) ->
+    not_found.
+
+-endif.

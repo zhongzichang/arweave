@@ -21,8 +21,6 @@
 -export([init/1, handle_cast/2, handle_call/3, handle_info/2, terminate/2]).
 
 -include("ar.hrl").
--include("ar_vdf.hrl").
--include("ar_consensus.hrl").
 
 -include_lib("eunit/include/eunit.hrl").
 
@@ -82,23 +80,16 @@ account_tree_initialized(Blocks) ->
     gen_server:cast(?MODULE, {account_tree_initialized, Blocks}).
 
 encode_session_key({NextSeed, StartIntervalNumber, NextVDFDifficulty}) ->
-    {arweave_util:safe_encode(NextSeed), StartIntervalNumber, NextVDFDifficulty};
+    {arweave_lib_util:safe_encode(NextSeed), StartIntervalNumber, NextVDFDifficulty};
 encode_session_key(SessionKey) ->
     SessionKey.
 
 %% @doc Return true if the first solution is above the second one according
 %% to the protocol ordering.
--ifdef(LOCALNET).
-is_ahead_on_the_timeline(NonceLimiterInfo1, NonceLimiterInfo2) ->
-    #nonce_limiter_info{ global_step_number = N1 } = NonceLimiterInfo1,
-    #nonce_limiter_info{ global_step_number = N2 } = NonceLimiterInfo2,
-    N1 >= N2.
--else.
 is_ahead_on_the_timeline(NonceLimiterInfo1, NonceLimiterInfo2) ->
     #nonce_limiter_info{ global_step_number = N1 } = NonceLimiterInfo1,
     #nonce_limiter_info{ global_step_number = N2 } = NonceLimiterInfo2,
     N1 > N2.
--endif.
 
 session_key(#nonce_limiter_info{
                next_seed = NextSeed, global_step_number = StepNumber,
@@ -137,13 +128,8 @@ get_step_triplets(Info, PrevOutput, N) ->
     Steps = gen_server:call(?MODULE, {get_latest_step_triplets, SessionKey, N}, ?DEFAULT_CALL_TIMEOUT),
     filter_step_triplets(Steps, [PrevOutput, Info#nonce_limiter_info.output]).
 
--ifdef(LOCALNET).
-assert_step_number_is_ahead(StepNumber, PrevStepNumber) ->
-    true = StepNumber >= PrevStepNumber.
--else.
 assert_step_number_is_ahead(StepNumber, PrevStepNumber) ->
     true = StepNumber > PrevStepNumber.
--endif.
 
 %% @doc Return {Seed, NextSeed, PartitionUpperBound, NextPartitionUpperBound, VDFDifficulty}
 %% for the block mined at StepNumber considering its previous block PrevB.
@@ -206,30 +192,18 @@ get_active_partition_upper_bound(StepNumber, SessionKey) ->
 %% @doc Return the steps of the given interval. The steps are chosen
 %% according to the protocol. Return not_found if the corresponding hash chain is not
 %% computed yet.
--ifdef(LOCALNET).
-%% On localnet two blocks may be mined on the same step so this function may be called
-%% with the same StepNumber for both the StartStepNumber and EndStepNumber arguments.
-get_steps(StepNumber, StepNumber, _NextSeed, _NextVDFDifficulty) ->
-    not_found;
 get_steps(StartStepNumber, EndStepNumber, NextSeed, NextVDFDifficulty)
   when EndStepNumber > StartStepNumber ->
     SessionKey = session_key(NextSeed, StartStepNumber, NextVDFDifficulty),
     gen_server:call(?MODULE, {get_steps, StartStepNumber, EndStepNumber, SessionKey},
                     ?DEFAULT_CALL_TIMEOUT).
--else.
-get_steps(StartStepNumber, EndStepNumber, NextSeed, NextVDFDifficulty)
-  when EndStepNumber > StartStepNumber ->
-    SessionKey = session_key(NextSeed, StartStepNumber, NextVDFDifficulty),
-    gen_server:call(?MODULE, {get_steps, StartStepNumber, EndStepNumber, SessionKey},
-                    ?DEFAULT_CALL_TIMEOUT).
--endif.
 
 %% @doc Quickly validate the checkpoints of the latest step.
-validate_last_step_checkpoints(B = #block{ nonce_limiter_info = #nonce_limiter_info{
-                                                                   global_step_number = StepNumber } },
-                               PrevB = #block{ nonce_limiter_info = #nonce_limiter_info{
-                                                                       global_step_number = StepNumber } }, _PrevOutput) ->
-    validate_last_step_checkpoints_same_step_number(B, PrevB);
+validate_last_step_checkpoints(#block{ nonce_limiter_info = #nonce_limiter_info{
+                                                               global_step_number = StepNumber } },
+                               #block{ nonce_limiter_info = #nonce_limiter_info{
+                                                               global_step_number = StepNumber } }, _PrevOutput) ->
+    false;
 validate_last_step_checkpoints(#block{
                                   nonce_limiter_info = #nonce_limiter_info{ output = Output,
                                                                             global_step_number = StepNumber, seed = Seed,
@@ -261,28 +235,6 @@ validate_last_step_checkpoints(#block{
     end;
 validate_last_step_checkpoints(_B, _PrevB, _PrevOutput) ->
     false.
-
--ifdef(LOCALNET).
-%% On localnet two blocks may be mined on the same step. In this case
-%% we validate the last step checkpoints come from the previous block.
-validate_last_step_checkpoints_same_step_number(
-  #block{
-     nonce_limiter_info = #nonce_limiter_info{
-                             output = Output,
-                             last_step_checkpoints = [Output | _] = LastStepCheckpoints
-                            }
-    },
-  PrevB
- )
-  when length(LastStepCheckpoints) == ?VDF_CHECKPOINT_COUNT_IN_STEP ->
-    PrevInfo = get_or_init_nonce_limiter_info(PrevB),
-    PrevInfo#nonce_limiter_info.last_step_checkpoints == LastStepCheckpoints;
-validate_last_step_checkpoints_same_step_number(_B, _PrevB) ->
-    false.
--else.
-validate_last_step_checkpoints_same_step_number(_B, _PrevB) ->
-    false.
--endif.
 
 get_reset_frequency() ->
     ?NONCE_LIMITER_RESET_FREQUENCY.
@@ -322,22 +274,9 @@ mix_seed2(PrevOutput, SeedH) ->
 %% Assume the seeds are correct and the first block is above the second one
 %% according to the protocol.
 %% Emit {nonce_limiter, {invalid, H, ErrorCode}} or {nonce_limiter, {valid, H}}.
--ifdef(LOCALNET).
-%% On localnet two blocks may be mined on the same step. In this case
-%% we validate steps come from the previous block.
-request_validation_same_step_number(H, #nonce_limiter_info{ steps = Steps },
-                                    #nonce_limiter_info{ steps = Steps }) ->
-    spawn(fun() -> ar_events:send(nonce_limiter, {valid, H}) end);
-request_validation_same_step_number(H, _Info, _PrevInfo) ->
-    spawn(fun() -> ar_events:send(nonce_limiter, {invalid, H, 1}) end).
--else.
-request_validation_same_step_number(H, _Info, _PrevInfo) ->
-    spawn(fun() -> ar_events:send(nonce_limiter, {invalid, H, 1}) end).
--endif.
-
-request_validation(H, #nonce_limiter_info{ global_step_number = N } = Info,
-                   #nonce_limiter_info{ global_step_number = N } = PrevInfo) ->
-    request_validation_same_step_number(H, Info, PrevInfo);
+request_validation(H, #nonce_limiter_info{ global_step_number = N },
+                   #nonce_limiter_info{ global_step_number = N }) ->
+    spawn(fun() -> ar_events:send(nonce_limiter, {invalid, H, 1}) end);
 request_validation(H, #nonce_limiter_info{ output = Output,
                                            steps = [Output | _] = StepsToValidate } = Info, PrevInfo) ->
     #nonce_limiter_info{ output = PrevOutput,
@@ -371,7 +310,8 @@ request_validation(H, #nonce_limiter_info{ output = Output,
     {StartStepNumber, StartOutput, ComputedSteps} =
         skip_already_computed_steps(PrevStepNumber, StepNumber, PrevOutput,
                                     StepsToValidate, SessionSteps),
-    ?LOG_INFO([{event, vdf_validation_start}, {block, arweave_util:encode(H)},
+    ?LOG_INFO([{event, vdf_validation_start},
+               {block, arweave_lib_util:encode(H)},
                {session_key, encode_session_key(SessionKey)},
                {next_session_key, encode_session_key(NextSessionKey)},
                {prev_step_number, PrevStepNumber}, {step_number, StepNumber},
@@ -448,10 +388,10 @@ request_validation(H, #nonce_limiter_info{ output = Output,
                                                        EntropyResetPoint, crypto:hash(sha256, Seed),
                                                        ThreadCount, VDFDifficulty}),
                                           ?LOG_ERROR([{event, nonce_limiter_validation_failed},
-                                                      {block, arweave_util:encode(H)},
+                                                      {block, arweave_lib_util:encode(H)},
                                                       {start_step_number, StartStepNumber2},
                                                       {error_id, ErrorID},
-                                                      {prev_output, arweave_util:encode(StartOutput2)},
+                                                      {prev_output, arweave_lib_util:encode(StartOutput2)},
                                                       {exception, io_lib:format("~p", [Exc])}]),
                                           ar_events:send(nonce_limiter, {validation_error, H});
                                       false ->
@@ -485,7 +425,7 @@ get_last_step_checkpoints(Info) ->
     Info#nonce_limiter_info.last_step_checkpoints.
 
 get_or_init_nonce_limiter_info(#block{ height = Height, indep_hash = H } = B) ->
-    case Height >= ar_fork:height_2_6() of
+    case Height >= arweave_lib_constants:height_2_6() of
         true ->
             B#block.nonce_limiter_info;
         false ->
@@ -495,7 +435,7 @@ get_or_init_nonce_limiter_info(#block{ height = Height, indep_hash = H } = B) ->
     end.
 
 get_or_init_nonce_limiter_info(#block{ height = Height } = B, RecentBI) ->
-    case Height >= ar_fork:height_2_6() of
+    case Height >= arweave_lib_constants:height_2_6() of
         true ->
             B#block.nonce_limiter_info;
         false ->
@@ -542,7 +482,7 @@ get_blocks() ->
     [B | get_blocks(B#block.previous_block, 1)].
 
 get_blocks(H, N) ->
-    case N >= ar_block:get_consensus_window_size() of
+    case N >= arweave_lib_constants:get_consensus_window_size() of
         true ->
             [];
         false ->
@@ -682,7 +622,7 @@ handle_call(Request, _From, State) ->
 
 handle_cast(check_external_vdf_server_input,
             #state{ last_external_update = {_, 0} } = State) ->
-    arweave_util:cast_after(1000, ?MODULE, check_external_vdf_server_input),
+    ar_util:cast_after(1000, ?MODULE, check_external_vdf_server_input),
     {noreply, State};
 handle_cast(check_external_vdf_server_input,
             #state{ last_external_update = {_, Time} } = State) ->
@@ -691,9 +631,9 @@ handle_cast(check_external_vdf_server_input,
         true ->
             ?LOG_WARNING([{event, no_message_from_any_vdf_servers},
                           {last_message_seconds_ago, (Now - Time) div 1000}]),
-            arweave_util:cast_after(30000, ?MODULE, check_external_vdf_server_input);
+            ar_util:cast_after(30000, ?MODULE, check_external_vdf_server_input);
         false ->
-            arweave_util:cast_after(1000, ?MODULE, check_external_vdf_server_input)
+            ar_util:cast_after(1000, ?MODULE, check_external_vdf_server_input)
     end,
     {noreply, State};
 
@@ -717,7 +657,7 @@ handle_cast({initialize, _}, State) ->
     {noreply, State};
 
 handle_cast({account_tree_initialized, Blocks}, State) ->
-    {noreply, handle_initialized(lists:sublist(Blocks, ar_block:get_consensus_window_size()), State)};
+    {noreply, handle_initialized(lists:sublist(Blocks, arweave_lib_constants:get_consensus_window_size()), State)};
 
 handle_cast({apply_tip, B, PrevB}, State) ->
     {noreply, apply_tip2(B, PrevB, State)};
@@ -788,7 +728,7 @@ handle_info({event, node_state, {checkpoint_block, _B}},
     %% applied yet.
     {noreply, State};
 handle_info({event, node_state, {checkpoint_block, B}}, State) ->
-    case B#block.height < ar_fork:height_2_6() of
+    case B#block.height < arweave_lib_constants:height_2_6() of
         true ->
             {noreply, State};
         false ->
@@ -834,9 +774,9 @@ handle_info({computed, Args}, State) ->
                     ok;
                 false ->
                     ?LOG_WARNING([{event, computed_for_outdated_key}, {step_number, StepNumber},
-                                  {output, arweave_util:encode(Output)},
-                                  {prev_output, arweave_util:encode(PrevOutput)},
-                                  {session_output, arweave_util:encode(SessionOutput2)},
+                                  {output, arweave_lib_util:encode(Output)},
+                                  {prev_output, arweave_lib_util:encode(PrevOutput)},
+                                  {session_output, arweave_lib_util:encode(SessionOutput2)},
                                   {current_session_key, encode_session_key(CurrentSessionKey)},
                                   {session_key, encode_session_key(SessionKey)}])
             end,
@@ -915,7 +855,8 @@ send_output(SessionKey, Session) ->
 
 dump_error(Data) ->
     DataDir = arweave_config:get([data_dir]),
-    ErrorID = binary_to_list(arweave_util:encode(crypto:strong_rand_bytes(8))),
+    ErrorID =
+        binary_to_list(arweave_lib_util:encode(crypto:strong_rand_bytes(8))),
     ErrorDumpFile = filename:join(DataDir, "error_dump_" ++ ErrorID),
     file:write_file(ErrorDumpFile, term_to_binary(Data)),
     ErrorID.
@@ -972,7 +913,7 @@ handle_initialized([B | Blocks], State) ->
     handle_initialized2(lists:reverse(Blocks2), State).
 
 take_blocks_after_fork([#block{ height = Height } = B | Blocks]) ->
-    case Height + 1 >= ar_fork:height_2_6() of
+    case Height + 1 >= arweave_lib_constants:height_2_6() of
         true ->
             [B | take_blocks_after_fork(Blocks)];
         false ->
@@ -1032,21 +973,11 @@ apply_chain(Info, PrevInfo) ->
             VDFDifficulty, NextVDFDifficulty, Steps, LastStepCheckpoints},
     gen_server:cast(?MODULE, {validated_steps, Args}).
 
--ifdef(LOCALNET).
-assert_step_count(StepNumber, PrevStepNumber, Steps) ->
-    case StepNumber == PrevStepNumber of
-        true ->
-            true = length(Steps) > 0;
-        false ->
-            true = StepNumber - PrevStepNumber == length(Steps)
-    end.
--else.
 assert_step_count(StepNumber, PrevStepNumber, Steps) ->
     true = StepNumber - PrevStepNumber == length(Steps).
--endif.
 
 apply_tip(#block{ height = Height } = B, PrevB, #state{ sessions = Sessions } = State) ->
-    case Height + 1 < ar_fork:height_2_6() of
+    case Height + 1 < arweave_lib_constants:height_2_6() of
         true ->
             State;
         false ->
@@ -1060,7 +991,7 @@ apply_tip(#block{ height = Height } = B, PrevB, #state{ sessions = Sessions } = 
                 end,
             case gb_sets:is_empty(Sessions) of
                 true ->
-                    true = (Height + 1) == ar_fork:height_2_6(),
+                    true = (Height + 1) == arweave_lib_constants:height_2_6(),
                     State3 = apply_base_block(B, State2),
                     State3;
                 false ->
@@ -1217,7 +1148,7 @@ schedule_step(State) ->
 get_or_init_nonce_limiter_info(#block{ height = Height } = B, Seed, PartitionUpperBound) ->
     NextSeed = B#block.indep_hash,
     NextPartitionUpperBound = B#block.weave_size,
-    case Height + 1 == ar_fork:height_2_6() of
+    case Height + 1 == arweave_lib_constants:height_2_6() of
         true ->
             Output = crypto:hash(sha256, Seed),
             #nonce_limiter_info{ output = Output, seed = Seed, next_seed = NextSeed,
@@ -1244,7 +1175,7 @@ apply_external_update2(Update, State) ->
                         true ->
                             ?LOG_DEBUG([{event, apply_external_vdf},
                                         {result, ahead_of_server},
-                                        {vdf_server, arweave_util:format_peer(Peer)},
+                                        {vdf_server, arweave_lib_util:format_peer(Peer)},
                                         {session_key, encode_session_key(SessionKey)},
                                         {client_step_number, CurrentStepNumber},
                                         {server_step_number, StepNumber}]);
@@ -1270,7 +1201,7 @@ apply_external_update_session_not_found(Update, State) ->
             %% Inform the peer we have not initialized the corresponding session yet.
             ?LOG_DEBUG([{event, apply_external_vdf},
                         {result, session_not_found},
-                        {vdf_server, arweave_util:format_peer(Peer)},
+                        {vdf_server, arweave_lib_util:format_peer(Peer)},
                         {is_partial, IsPartial},
                         {session_key, encode_session_key(SessionKey)},
                         {server_step_number, StepNumber}]),
@@ -1322,7 +1253,8 @@ apply_external_update3(Update, CurrentSession, State) ->
                     %% Inform the peer we miss some steps.
                     ?LOG_DEBUG([{event, apply_external_vdf},
                                 {result, missing_steps},
-                                {vdf_server, arweave_util:format_peer(Peer)},
+                                {vdf_server,
+                                    arweave_lib_util:format_peer(Peer)},
                                 {is_partial, IsPartial},
                                 {session_key, encode_session_key(SessionKey)},
                                 {client_step_number, CurrentStepNumber},
@@ -1353,7 +1285,7 @@ apply_external_update4(State, SessionKey, Session, Steps) ->
     #state{ last_external_update = {Peer, _} } = State,
 
     ?LOG_DEBUG([{event, new_vdf_step}, {source, apply_external_vdf},
-                {vdf_server, arweave_util:format_peer(Peer)},
+                {vdf_server, arweave_lib_util:format_peer(Peer)},
                 {session_key, encode_session_key(SessionKey)},
                 {step_number, Session#vdf_session.step_number},
                 {length, length(Steps)}]),
@@ -1489,7 +1421,7 @@ debug_double_check(Label, Result, Func, Args) ->
                 true ->
                     Result;
                 false ->
-                    ID = arweave_util:encode(crypto:strong_rand_bytes(16)),
+                    ID = arweave_lib_util:encode(crypto:strong_rand_bytes(16)),
                     file:write_file(Label ++ "_" ++ binary_to_list(ID),
                                     term_to_binary(Args)),
                     Event = "nonce_limiter_" ++ Label ++ "_mismatch",

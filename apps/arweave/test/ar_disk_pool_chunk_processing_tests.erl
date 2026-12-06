@@ -1,11 +1,11 @@
 -module(ar_disk_pool_chunk_processing_tests).
 
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("arweave_storage/include/arweave_storage.hrl").
 
 -include_lib("arweave_config/include/arweave_config.hrl").
 
 -include("ar.hrl").
--include("ar_consensus.hrl").
 -include("ar_data_sync.hrl").
 
 
@@ -33,6 +33,17 @@ may_conclude_accumulation_test_() ->
 
 multi_module_chunk_cache_accounting_test_() ->
     {timeout, ?TEST_NODE_TIMEOUT, fun test_multi_module_chunk_cache_accounting/0}.
+
+concurrent_duplicate_chunk_stored_once_test_() ->
+    {timeout, ?TEST_NODE_TIMEOUT, fun test_concurrent_duplicate_chunk_stored_once/0}.
+
+concurrent_duplicate_chunk_stored_after_failed_write_test_() ->
+    {timeout, ?TEST_NODE_TIMEOUT,
+        fun test_concurrent_duplicate_chunk_stored_after_failed_write/0}.
+
+duplicate_chunk_admitted_before_first_write_stored_once_test_() ->
+    {timeout, ?TEST_NODE_TIMEOUT,
+        fun test_duplicate_chunk_admitted_before_first_write_stored_once/0}.
 
 %% -------------------------------------------------------------------
 %% Helpers
@@ -150,7 +161,7 @@ test_blacklisted_byte_skipped() ->
     {ok, {TXOffset, _}} = ar_test_await:tx_offset_known(TX#tx.id),
     AbsoluteEndOffset = TXOffset,
     %% Blacklist this byte offset before the chunk matures.
-    ar_ets_intervals:add(ar_tx_blacklist_offsets, AbsoluteEndOffset,
+    arweave_lib_ets_intervals:add(ar_tx_blacklist_offsets, AbsoluteEndOffset,
         AbsoluteEndOffset - 1),
     %% Mine enough blocks to push past the disk pool threshold.
     ar_test_node:mine(main),
@@ -162,12 +173,19 @@ test_blacklisted_byte_skipped() ->
     %% The chunk should be cleaned from the disk pool (CanRemoveFromDiskPool preserved
     %% for blacklisted offsets) but NOT stored at the blacklisted offset.
     true = wait_until_disk_pool_size(0),
-    StoreID = ar_storage_module:id(hd(StorageModules)),
-    ?assertEqual(false,
-        ar_sync_record:is_recorded(AbsoluteEndOffset, ar_data_sync, StoreID)),
+    #store_info{id = StoreID} = arweave_storage:store_info(hd(StorageModules)),
+    ?assertEqual(
+        false,
+        arweave_storage:is_recorded(
+            AbsoluteEndOffset,
+            any_packing,
+            {ar_data_sync, byte},
+            StoreID
+        )
+    ),
     %% Clean up the blacklist entry.
-    ar_ets_intervals:delete(ar_tx_blacklist_offsets, AbsoluteEndOffset,
-        AbsoluteEndOffset - 1).
+    arweave_lib_ets_intervals:delete(ar_tx_blacklist_offsets,
+        AbsoluteEndOffset, AbsoluteEndOffset - 1).
 
 %% -------------------------------------------------------------------
 %% When the chunk cache is full, the matured chunk offset processing
@@ -193,18 +211,20 @@ test_chunk_cache_full_defers_processing() ->
     ar_test_node:mine(main),
     ?assertMatch({ok, _}, ar_test_await:node_height(main, 2)),
     %% Saturate the chunk cache to prevent processing.
-    [{_, Limit}] = ets:lookup(ar_data_sync_state, chunk_cache_size_limit),
-    ets:insert(ar_data_sync_state, {chunk_cache_size, Limit + 100}),
-    %% Mine the remaining blocks to push past the threshold.
-    ar_test_node:mine(main),
-    ?assertMatch({ok, _}, ar_test_await:node_height(main, 3)),
-    ar_test_node:mine(main),
-    ?assertMatch({ok, _}, ar_test_await:node_height(main, 4)),
-    %% The chunk should still be in the disk pool because the cache is full.
-    timer:sleep(5_000),
-    ?assertNotEqual([], ar_disk_pool:debug_get_chunks()),
-    %% Drain the cache.
-    ets:insert(ar_data_sync_state, {chunk_cache_size, 0}),
+    Limit = ar_chunk_cache:limit(),
+    {ok, CacheRef} = ar_chunk_cache:reserve(test_store, Limit),
+    try
+        %% Mine the remaining blocks to push past the threshold.
+        ar_test_node:mine(main),
+        ?assertMatch({ok, _}, ar_test_await:node_height(main, 3)),
+        ar_test_node:mine(main),
+        ?assertMatch({ok, _}, ar_test_await:node_height(main, 4)),
+        %% Observe a five-second full-cache period before allowing it to drain.
+        timer:sleep(5_000),
+        ?assertNotEqual([], ar_disk_pool:debug_get_chunks())
+    after
+        ar_chunk_cache:release(CacheRef)
+    end,
     %% The chunk should now process and leave the disk pool.
     true = wait_until_disk_pool_size(0).
 
@@ -215,9 +235,8 @@ test_chunk_cache_full_defers_processing() ->
 %% -------------------------------------------------------------------
 test_chunk_data_not_found_resilience() ->
     Addr = ar_test_node:generate_address(main),
-    StorageModules = [{0, 10 * ?PARTITION_SIZE,
-        ar_test_node:storage_module_packing(Addr, 0)}],
-    StoreID = ar_storage_module:id(hd(StorageModules)),
+    StorageModules = [{0, 10 * ?PARTITION_SIZE, ar_test_node:storage_module_packing(Addr, 0)}],
+    #store_info{id = StoreID} = arweave_storage:store_info(hd(StorageModules)),
     Wallet = ar_test_data_sync:setup_main_node(
         #{ addr => Addr, [storage_modules] => StorageModules }),
     #{ tx := MissingTX, data_root := MissingDataRoot,
@@ -263,7 +282,7 @@ test_chunk_data_not_found_resilience() ->
     %% Both chunks should be removed from the disk pool: the healthy one because it was
     %% successfully processed, and the missing one because its data is gone (keeping a
     %% dead entry would block re-ingestion and cause repeated errors every scan cycle).
-    %% The data root is on-chain so normal peer sync can recover the missing chunk.
+    %% The data root is on-chain so byte peer sync can recover the missing chunk.
     true = wait_until_disk_pool_size(0).
 
 %% -------------------------------------------------------------------
@@ -275,9 +294,8 @@ test_chunk_data_not_found_resilience() ->
 %% -------------------------------------------------------------------
 test_may_conclude_accumulation() ->
     Addr = ar_test_node:generate_address(main),
-    StorageModules = [{0, 10 * ?PARTITION_SIZE,
-        ar_test_node:storage_module_packing(Addr, 0)}],
-    StoreID = ar_storage_module:id(hd(StorageModules)),
+    StorageModules = [{0, 10 * ?PARTITION_SIZE, ar_test_node:storage_module_packing(Addr, 0)}],
+    #store_info{id = StoreID} = arweave_storage:store_info(hd(StorageModules)),
     Wallet = ar_test_data_sync:setup_main_node(
         #{ addr => Addr, [storage_modules] => StorageModules }),
     Chunks = [crypto:strong_rand_bytes(?DATA_CHUNK_SIZE)],
@@ -332,7 +350,7 @@ test_may_conclude_accumulation() ->
     true = wait_until_disk_pool_size(0).
 
 %% -------------------------------------------------------------------
-%% The disk pool casts pack_and_store_chunk to every storage module
+%% The disk pool hands chunks to sync ingestion for every storage module
 %% covering a matured chunk and must increment chunk_cache_size once per
 %% cast, because each ar_data_sync worker decrements it once.
 %% -------------------------------------------------------------------
@@ -344,8 +362,10 @@ test_multi_module_chunk_cache_accounting() ->
         {0, 4 * ?DATA_CHUNK_SIZE, Packing},
         {3 * ?DATA_CHUNK_SIZE, 4 * ?DATA_CHUNK_SIZE, Packing}
     ],
-    StoreID1 = ar_storage_module:id(lists:nth(1, StorageModules)),
-    StoreID2 = ar_storage_module:id(lists:nth(2, StorageModules)),
+    #store_info{id = StoreID1} =
+        arweave_storage:store_info(lists:nth(1, StorageModules)),
+    #store_info{id = StoreID2} =
+        arweave_storage:store_info(lists:nth(2, StorageModules)),
     Wallet = ar_test_data_sync:setup_main_node(
         #{ addr => Addr, [storage_modules] =>
             StorageModules }),
@@ -373,19 +393,16 @@ test_multi_module_chunk_cache_accounting() ->
     true = wait_until_disk_pool_size(0),
     %% Assert chunk cache is cleaned up. Everything async has completed by
     %% this point, so the short timeout is safe.
-    ok = ar_test_await:until(chunk_cache_settled,
-        fun() -> chunk_cache_size() =:= 0 end, 10_000),
-    ?assertEqual(0, chunk_cache_size()).
+    ok = ar_test_await:until(
+        chunk_cache_settled,
+        fun() -> ar_chunk_cache:reserved_size() =:= 0 end,
+        10_000
+    ),
+    ?assertEqual(0, ar_chunk_cache:reserved_size()).
 
 %% -------------------------------------------------------------------
 %% Internal
 %% -------------------------------------------------------------------
-
-chunk_cache_size() ->
-    case ets:lookup(ar_data_sync_state, chunk_cache_size) of
-        [{_, Size}] -> Size;
-        _ -> undefined
-    end.
 
 parse_disk_pool_chunk(Bin) ->
     case binary_to_term(Bin, [safe]) of
@@ -396,3 +413,155 @@ parse_disk_pool_chunk(Bin) ->
         R ->
             R
     end.
+
+%% -------------------------------------------------------------------
+%% A chunk submitted again while its first submission is still being
+%% stored should be refused as in flight, without being written. A retry
+%% after the first write completes should be accepted without writing the
+%% chunk again. Every write adds the chunk to disk_pool_size, which only
+%% the removal of the indexed copy gives back.
+%% -------------------------------------------------------------------
+test_concurrent_duplicate_chunk_stored_once() ->
+    JSON = post_tx_and_build_chunk_json(),
+    Test = self(),
+    Calls = atomics:new(1, []),
+    Mocks = [hold_first_put_chunk_data(Test, Calls, passthrough)],
+    ar_test_node:run_with_mocked([main], Mocks, fun() ->
+        post_chunk_async(first_reply, JSON),
+        Writer = receive {holding_first_write, Pid} -> Pid end,
+        ?assertMatch(
+            {ok, {{<<"409">>, _}, _, <<"{\"error\":\"chunk_in_flight\"}">>, _, _}},
+            ar_test_node:post_chunk(main, JSON)),
+        Writer ! release_first_write,
+        receive {first_reply, FirstReply} ->
+            ?assertMatch({ok, {{<<"200">>, _}, _, _, _, _}}, FirstReply)
+        end,
+        ?assertMatch({ok, {{<<"200">>, _}, _, _, _, _}},
+            ar_test_node:post_chunk(main, JSON)),
+        ?assertEqual(1, atomics:get(Calls, 1))
+    end).
+
+%% -------------------------------------------------------------------
+%% When the first submission of a chunk fails to store it, a retry of a
+%% submission refused as in flight should store the chunk.
+%% -------------------------------------------------------------------
+test_concurrent_duplicate_chunk_stored_after_failed_write() ->
+    JSON = post_tx_and_build_chunk_json(),
+    Test = self(),
+    Calls = atomics:new(1, []),
+    Mocks = [hold_first_put_chunk_data(Test, Calls, {error, injected})],
+    ar_test_node:run_with_mocked([main], Mocks, fun() ->
+        post_chunk_async(first_reply, JSON),
+        Writer = receive {holding_first_write, Pid} -> Pid end,
+        ?assertMatch({ok, {{<<"409">>, _}, _, _, _, _}},
+            ar_test_node:post_chunk(main, JSON)),
+        Writer ! release_first_write,
+        receive {first_reply, FirstReply} ->
+            ?assertMatch({ok, {{<<"500">>, _}, _, _, _, _}}, FirstReply)
+        end,
+        ?assertMatch({ok, {{<<"200">>, _}, _, _, _, _}},
+            ar_test_node:post_chunk(main, JSON)),
+        ?assertEqual(2, atomics:get(Calls, 1))
+    end).
+
+%% -------------------------------------------------------------------
+%% A submission admitted before a concurrent submission of the same chunk
+%% stored it, and given the claim only after that, should find the stored
+%% chunk rather than write it again. The data root is confirmed and has
+%% no disk pool state, so each submission would otherwise derive its own
+%% data root timestamp and with it its own disk pool index key.
+%% -------------------------------------------------------------------
+test_duplicate_chunk_admitted_before_first_write_stored_once() ->
+    Addr = ar_test_node:generate_address(main),
+    StorageModules = [{0, 10 * ?PARTITION_SIZE,
+        ar_test_node:storage_module_packing(Addr, 0)}],
+    Wallet = ar_test_data_sync:setup_main_node(
+        #{ addr => Addr, [storage_modules] => StorageModules }),
+    #{ tx := TX, data_root := DataRoot, data_tree := DataTree, chunks := Chunks } =
+        ar_test_data_sync:make_fixed_data_tx(
+            Wallet,
+            [crypto:strong_rand_bytes(?DATA_CHUNK_SIZE)]
+        ),
+    ar_test_node:assert_post_tx_to_peer(main, TX),
+    ar_test_node:mine(main),
+    ?assertMatch({ok, _}, ar_test_await:node_height(main, 1)),
+    {ok, _} = ar_test_await:tx_offset_known(TX#tx.id),
+    %% Simulate the expiry of the disk pool state of the confirmed data root.
+    DataRootID = ar_data_roots:id(DataRoot, ?DATA_CHUNK_SIZE),
+    ar_disk_pool:delete_data_root_state(DataRootID),
+    JSON = build_chunk_json(DataRoot, DataTree, Chunks),
+    Test = self(),
+    Validations = atomics:new(1, []),
+    Writes = atomics:new(1, []),
+    Mocks = [
+        %% Hold the first submission after its admission, before the claim.
+        {ar_poa, validate_data_path,
+            fun(Root, Offset, TXSize, DataPath, Chunk, Peer) ->
+                case atomics:add_get(Validations, 1, 1) of
+                    1 ->
+                        Test ! {holding_first_validation, self()},
+                        receive release_first_validation -> ok end;
+                    _ ->
+                        ok
+                end,
+                meck:passthrough([Root, Offset, TXSize, DataPath, Chunk, Peer])
+            end},
+        {ar_data_sync, put_chunk_data, fun(Key, StoreID, Value) ->
+            atomics:add(Writes, 1, 1),
+            meck:passthrough([Key, StoreID, Value])
+        end}
+    ],
+    ar_test_node:run_with_mocked([main], Mocks, fun() ->
+        post_chunk_async(first_reply, JSON),
+        Validator = receive {holding_first_validation, Pid} -> Pid end,
+        ?assertMatch({ok, {{<<"200">>, _}, _, _, _, _}},
+            ar_test_node:post_chunk(main, JSON)),
+        Validator ! release_first_validation,
+        receive {first_reply, FirstReply} ->
+            ?assertMatch({ok, {{<<"200">>, _}, _, _, _, _}}, FirstReply)
+        end,
+        ?assertEqual(1, atomics:get(Writes, 1))
+    end).
+
+post_tx_and_build_chunk_json() ->
+    Wallet = ar_test_data_sync:setup_main_node(),
+    #{ tx := TX, data_root := DataRoot, data_tree := DataTree, chunks := Chunks } =
+        ar_test_data_sync:make_fixed_data_tx(
+            Wallet,
+            [crypto:strong_rand_bytes(?DATA_CHUNK_SIZE)]
+        ),
+    ar_test_node:assert_post_tx_to_peer(main, TX),
+    build_chunk_json(DataRoot, DataTree, Chunks).
+
+build_chunk_json(DataRoot, DataTree, Chunks) ->
+    [{_ChunkEndOffset, Proof}] = ar_test_data_sync:build_proofs(
+        DataRoot,
+        DataTree,
+        Chunks,
+        #{ proof_offset => end_offset }
+    ),
+    ar_serialize:jsonify(Proof).
+
+post_chunk_async(Tag, JSON) ->
+    Test = self(),
+    spawn_link(fun() -> Test ! {Tag, ar_test_node:post_chunk(main, JSON)} end).
+
+%% @doc Mock ar_data_sync:put_chunk_data/3 to hold the first write, between
+%% the duplicate check and the write, until released, and then either write
+%% the chunk or return FirstResult.
+hold_first_put_chunk_data(Test, Calls, FirstResult) ->
+    {ar_data_sync, put_chunk_data, fun(Key, StoreID, Value) ->
+        case atomics:add_get(Calls, 1, 1) of
+            1 ->
+                Test ! {holding_first_write, self()},
+                receive release_first_write -> ok end,
+                case FirstResult of
+                    passthrough ->
+                        meck:passthrough([Key, StoreID, Value]);
+                    _ ->
+                        FirstResult
+                end;
+            _ ->
+                meck:passthrough([Key, StoreID, Value])
+        end
+    end}.

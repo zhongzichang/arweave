@@ -13,16 +13,16 @@
 block_to_binary_test_() ->
     %% Set the mainnet values here because we are using the mainnet fixtures.
     ar_test_node:test_with_all_nodes_mocked([
-            {ar_fork, height_1_6, fun() -> 95000 end},
-            {ar_fork, height_1_7, fun() -> 235200 end},
-            {ar_fork, height_1_8, fun() -> 269510 end},
-            {ar_fork, height_1_9, fun() -> 315700 end},
-            {ar_fork, height_2_0, fun() -> 422250 end},
-            {ar_fork, height_2_2, fun() -> 552180 end},
-            {ar_fork, height_2_3, fun() -> 591140 end},
-            {ar_fork, height_2_4, fun() -> 633720 end},
-            {ar_fork, height_2_5, fun() -> 812970 end},
-            {ar_fork, height_2_6, fun() -> infinity end}],
+            {arweave_lib_constants, height_1_6, fun() -> 95000 end},
+            {arweave_lib_constants, height_1_7, fun() -> 235200 end},
+            {arweave_lib_constants, height_1_8, fun() -> 269510 end},
+            {arweave_lib_constants, height_1_9, fun() -> 315700 end},
+            {arweave_lib_constants, height_2_0, fun() -> 422250 end},
+            {arweave_lib_constants, height_2_2, fun() -> 552180 end},
+            {arweave_lib_constants, height_2_3, fun() -> 591140 end},
+            {arweave_lib_constants, height_2_4, fun() -> 633720 end},
+            {arweave_lib_constants, height_2_5, fun() -> 812970 end},
+            {arweave_lib_constants, height_2_6, fun() -> infinity end}],
         fun test_block_to_binary/0).
 
 test_block_to_binary() ->
@@ -38,7 +38,7 @@ test_block_to_binary([], _TXFixtureDir) ->
 test_block_to_binary([Fixture | Fixtures], TXFixtureDir) ->
     {ok, Bin} = file:read_file(Fixture),
     B = ar_storage:migrate_block_record(binary_to_term(Bin)),
-    ?debugFmt("Block ~s, height ~B.~n", [arweave_util:encode(B#block.indep_hash),
+    ?debugFmt("Block ~s, height ~B.~n", [arweave_lib_util:encode(B#block.indep_hash),
             B#block.height]),
     test_block_to_binary(B),
     RandomTags = [crypto:strong_rand_bytes(rand:uniform(2))
@@ -187,9 +187,9 @@ block_index_to_binary_test() ->
 %% @doc Convert a new block into JSON and back, ensure the result is the same.
 block_roundtrip_test_() ->
     ar_test_node:test_with_all_nodes_mocked([
-            {ar_fork, height_2_6, fun() -> infinity end},
-            {ar_fork, height_2_6_8, fun() -> infinity end},
-            {ar_fork, height_2_7, fun() -> infinity end}],
+            {arweave_lib_constants, height_2_6, fun() -> infinity end},
+            {arweave_lib_constants, height_2_6_8, fun() -> infinity end},
+            {arweave_lib_constants, height_2_7, fun() -> infinity end}],
         fun test_block_roundtrip/0).
 
 test_block_roundtrip() ->
@@ -217,6 +217,34 @@ tx_roundtrip_test() ->
         ar_serialize:json_struct_to_tx(JsonTX)
     ).
 
+%% A standalone transaction must be a full record.
+binary_to_tx_rejects_bare_tx_id_test() ->
+    TXID = crypto:strong_rand_bytes(32),
+    ?assertEqual({error, transaction_identifier_only},
+                 ar_serialize:binary_to_tx(<< 32:24, TXID/binary >>)),
+    TX = ar_tx:sign((ar_tx:new(<<"test">>))#tx{ format = 2 },
+                    ar_wallet:new(?RSA_KEY_TYPE)),
+    ?assertMatch({ok, #tx{ id = ID }} when ID == TX#tx.id,
+                 ar_serialize:binary_to_tx(ar_serialize:tx_to_binary(TX))).
+
+%% Only formats 1 and 2 exist.
+json_struct_to_tx_rejects_unsupported_format_test() ->
+    TX = (ar_tx:new(<<"test">>))#tx{ format = 2 },
+    {Props} = ar_serialize:dejsonify(
+            ar_serialize:jsonify(ar_serialize:tx_to_json_struct(TX))),
+    WithFormat = fun(Format) ->
+        {lists:keyreplace(<<"format">>, 1, Props, {<<"format">>, Format})}
+    end,
+    ?assertMatch(#tx{ format = 1 }, ar_serialize:json_struct_to_tx(WithFormat(1))),
+    ?assertMatch(#tx{ format = 2 },
+            ar_serialize:json_struct_to_tx(WithFormat(<<"2">>))),
+    lists:foreach(
+        fun(Format) ->
+            ?assertThrow({error, unsupported_tx_format},
+                    ar_serialize:json_struct_to_tx(WithFormat(Format)))
+        end,
+        [0, 3, <<"3">>, -1]).
+
 oversized_json_integer_rejected_test() ->
     TXBase = ar_tx:new(<<"test">>),
     TX = TXBase#tx{
@@ -241,6 +269,26 @@ oversized_json_integer_rejected_test() ->
         end,
         [<<"quantity">>, <<"reward">>]
     ).
+
+etf_decode_test() ->
+    Term = lists:duplicate(100, <<"a">>),
+    Compressed = term_to_binary(Term, [compressed]),
+    ?assertMatch(<< 131, 80, _/binary >>, Compressed),
+    ?assertEqual({ok, Term}, ar_serialize:etf_decode(term_to_binary(Term))),
+    ?assertEqual({error, compressed_etf}, ar_serialize:etf_decode(Compressed)),
+    ?assertEqual({error, invalid_etf}, ar_serialize:etf_decode(<<"not etf">>)),
+    ?assertEqual({error, invalid_etf}, ar_serialize:etf_decode(<<>>)).
+
+compressed_wallet_chunk_rejected_test() ->
+    Wallet = {<< 0:256 >>, {1, <<>>, 1, true}},
+    Response = #{ next_cursor => last,
+            wallets => lists:duplicate(100, Wallet) },
+    Compressed = term_to_binary(Response, [compressed]),
+    ?assertMatch(<< 131, 80, _/binary >>, Compressed),
+    ?assertEqual({ok, Response}, ar_serialize:etf_to_wallet_chunk_response(
+            term_to_binary(Response))),
+    ?assertMatch({'EXIT', _},
+            ar_serialize:etf_to_wallet_chunk_response(Compressed)).
 
 diff_pair_infinity_and_oversized_integer_test() ->
     Jobs = fun(DiffBin) ->
@@ -507,7 +555,7 @@ partial_solution_response_to_json_struct_test() ->
             {Struct} = ar_serialize:dejsonify(ar_serialize:jsonify(
                     ar_serialize:partial_solution_response_to_json_struct(Case))),
             ?assertEqual(ExpectedH,
-                    arweave_util:decode(proplists:get_value(<<"indep_hash">>, Struct))),
+                    arweave_lib_util:decode(proplists:get_value(<<"indep_hash">>, Struct))),
             ?assertEqual(ExpectedStatus, proplists:get_value(<<"status">>, Struct))
         end,
         TestCases
@@ -543,10 +591,11 @@ jobs_to_json_struct_test() ->
 
 footprint_to_json_map_test() ->
     TestCases = [
-        {ar_intervals:new()},
-        {ar_intervals:from_list([{3, 0}, {2048, 1024}])},
-        {ar_intervals:from_list([{1024, 0}])},
-        {ar_intervals:from_list([{3, 0}, {10000, 500}, {200000, 100000}])}
+        {arweave_lib_intervals:new()},
+        {arweave_lib_intervals:from_list([{3, 0}, {2048, 1024}])},
+        {arweave_lib_intervals:from_list([{1024, 0}])},
+        {arweave_lib_intervals:from_list(
+            [{3, 0}, {10000, 500}, {200000, 100000}])}
     ],
     lists:foreach(
         fun(TestCase) ->

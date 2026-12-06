@@ -43,7 +43,6 @@
 
 -include_lib("arweave/include/ar.hrl").
 -include_lib("arweave_config/include/arweave_config.hrl").
--include_lib("arweave/include/ar_consensus.hrl").
 -include_lib("arweave/include/ar_mining.hrl").
 -include_lib("arweave/include/ar_pool.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -159,33 +158,11 @@ handle_call(Request, _From, State) ->
 handle_cast({cache_jobs, #jobs{ jobs = [] }}, State) ->
     {noreply, State};
 handle_cast({cache_jobs, Jobs}, State) ->
-    #jobs{ jobs = JobList, partial_diff = PartialDiff,
-           next_seed = NextSeed, seed = Seed,
-           interval_number = IntervalNumber,
-           next_vdf_difficulty = NextVDFDifficulty } = Jobs,
-    SessionKey = {NextSeed, IntervalNumber, NextVDFDifficulty},
-    SessionKeys = State#state.session_keys,
-    SessionKeys2 =
-        case lists:member(SessionKey, SessionKeys) of
-            true ->
-                SessionKeys;
-            false ->
-                [SessionKey | SessionKeys]
-        end,
-    JobList2 = [{Job#job.output, Job#job.global_step_number,
-                 Job#job.partition_upper_bound, Seed, PartialDiff} || Job <- JobList],
-    PrevJobList = maps:get(SessionKey, State#state.jobs_by_session_key, []),
-    JobList3 = JobList2 ++ PrevJobList,
-    JobsBySessionKey = maps:put(SessionKey, JobList3, State#state.jobs_by_session_key),
-    {SessionKeys3, JobsBySessionKey2} =
-        case length(SessionKeys2) == 3 of
-            true ->
-                [SK1, SK2, RemoveKey] = SessionKeys2,
-                {[SK1, SK2], maps:remove(RemoveKey, JobsBySessionKey)};
-            false ->
-                {SessionKeys2, JobsBySessionKey}
-        end,
-    {noreply, State#state{ session_keys = SessionKeys3,
+    #state{ session_keys = SessionKeys,
+            jobs_by_session_key = JobsBySessionKey } = State,
+    {SessionKeys2, JobsBySessionKey2} =
+        add_jobs_to_cache(Jobs, SessionKeys, JobsBySessionKey),
+    {noreply, State#state{ session_keys = SessionKeys2,
                            jobs_by_session_key = JobsBySessionKey2 }};
 
 handle_cast({post_partial_solution, Solution}, State) ->
@@ -201,6 +178,11 @@ handle_cast({post_partial_solution, Solution}, State) ->
 handle_cast(Cast, State) ->
     ?LOG_WARNING([{event, unhandled_cast}, {module, ?MODULE}, {cast, Cast}]),
     {noreply, State}.
+
+handle_info({event, solution, {_, #{ source := {pool, Ref} }}},
+        #state{ request_pid_by_ref = Map } = State)
+        when not is_map_key(Ref, Map) ->
+    {noreply, State};
 
 handle_info({event, solution,
              {rejected, #{ reason := mining_address_banned, source := {pool, Ref} }}}, State) ->
@@ -285,6 +267,26 @@ terminate(Reason, _State) ->
 %%%===================================================================
 %%% Private functions.
 %%%===================================================================
+
+%% @doc Cache a batch of jobs and make its session the most recent of the two
+%% kept, so a session the pool returns to is the one served again.
+add_jobs_to_cache(Jobs, SessionKeys, JobsBySessionKey) ->
+    #jobs{ jobs = JobList, partial_diff = PartialDiff,
+           next_seed = NextSeed, seed = Seed,
+           interval_number = IntervalNumber,
+           next_vdf_difficulty = NextVDFDifficulty } = Jobs,
+    SessionKey = {NextSeed, IntervalNumber, NextVDFDifficulty},
+    JobList2 = [{Job#job.output, Job#job.global_step_number,
+                 Job#job.partition_upper_bound, Seed, PartialDiff} || Job <- JobList],
+    PrevJobList = maps:get(SessionKey, JobsBySessionKey, []),
+    JobsBySessionKey2 = maps:put(SessionKey, JobList2 ++ PrevJobList, JobsBySessionKey),
+    case [SessionKey | lists:delete(SessionKey, SessionKeys)] of
+        [SessionKey1, SessionKey2, RemovedSessionKey] ->
+            {[SessionKey1, SessionKey2],
+             maps:remove(RemovedSessionKey, JobsBySessionKey2)};
+        SessionKeys2 ->
+            {SessionKeys2, JobsBySessionKey2}
+    end.
 
 get_jobs(PrevOutput, SessionKeys, JobCache) ->
     case SessionKeys of
@@ -415,7 +417,7 @@ process_partial_solution_partition_number(Solution, Ref) ->
     PartitionNumber = Solution#mining_solution.partition_number,
     PartitionUpperBound = Solution#mining_solution.partition_upper_bound,
     Max = ar_node:get_max_partition_number(PartitionUpperBound),
-    case PartitionNumber > Max of
+    case PartitionNumber < 0 orelse PartitionNumber > Max of
         false ->
             process_partial_solution_packing_difficulty(Solution, Ref);
         true ->
@@ -433,8 +435,9 @@ process_partial_solution_packing_difficulty(Solution, Ref) ->
     end.
 
 process_partial_solution_nonce(Solution, Ref) ->
-    Max = ar_block:get_max_nonce(Solution#mining_solution.packing_difficulty),
-    case Solution#mining_solution.nonce > Max of
+    Max = arweave_lib_constants:get_max_nonce(Solution#mining_solution.packing_difficulty),
+    Nonce = Solution#mining_solution.nonce,
+    case Nonce < 0 orelse Nonce > Max of
         false ->
             process_partial_solution_quick_pow(Solution, Ref);
         true ->
@@ -535,7 +538,8 @@ process_partial_solution_poa(Solution, Ref, H0, H1) ->
                 false ->
                     #partial_solution_response{ status = <<"rejected_bad_poa">> };
                 {true, ChunkID} when H1 == SolutionH ->
-                    PoACache = {{BlockStart1, RecallByte1, TXRoot1, BlockSize1, Packing}, ChunkID},
+                    PoACache = {{BlockStart1, RecallByte1, TXRoot1, BlockSize1, Packing,
+                                 SubChunkIndex}, ChunkID},
                     PoA2Cache = undefined,
                     process_partial_solution_difficulty(Solution, Ref, PoACache, PoA2Cache);
                 {true, ChunkID} ->
@@ -556,9 +560,9 @@ process_partial_solution_poa(Solution, Ref, H0, H1) ->
                                     #partial_solution_response{ status = <<"rejected_bad_poa">> };
                                 {true, Chunk2ID} ->
                                     PoA2Cache = {{BlockStart2, RecallByte2, TXRoot2, BlockSize2,
-                                                  Packing}, Chunk2ID},
+                                                  Packing, SubChunkIndex}, Chunk2ID},
                                     PoACache = {{BlockStart1, RecallByte1, TXRoot1, BlockSize1,
-                                                 Packing}, ChunkID},
+                                                 Packing, SubChunkIndex}, ChunkID},
                                     process_partial_solution_difficulty(Solution, Ref, PoACache, PoA2Cache)
                             end
                     end
@@ -662,6 +666,14 @@ we_have_partition_for_the_second_recall_byte(Candidate, [_Partition | Partitions
 %%% Tests.
 %%%===================================================================
 
+-ifdef(AR_TEST).
+accepted_rebase_without_pending_request_test() ->
+    State = #state{},
+    Event = {accepted, #{source => {pool, make_ref()},
+                         indep_hash => <<"rebased block">>, is_rebase => true}},
+    ?assertEqual({noreply, State}, handle_info({event, solution, Event}, State)).
+-endif.
+
 get_jobs_test() ->
     ?assertEqual(#jobs{}, get_jobs(<<>>, [], maps:new())),
 
@@ -716,6 +728,30 @@ get_jobs_test() ->
                  get_jobs(o2, [{ns, in, nvd}, {ns2, in2, nvd2}],
                           #{ {ns, in, nvd} => [{o, gsn, u, s, d}, {o2, gsn2, u2, s, d}],
                              {ns2, in2, nvd2} => [{o2, gsn2, u2, s2, d2}] })).
+
+add_jobs_to_cache_test() ->
+    Jobs = fun({NextSeed, Interval, NextVDFDifficulty}, Output) ->
+        #jobs{ jobs = [#job{ output = Output, global_step_number = 1,
+                             partition_upper_bound = 1 }],
+               partial_diff = d, seed = s, next_seed = NextSeed,
+               interval_number = Interval, next_vdf_difficulty = NextVDFDifficulty }
+    end,
+    SessionA = {a, 10, 1},
+    SessionB = {b, 10, 1},
+    SessionC = {c, 11, 1},
+    {Keys1, Cache1} = add_jobs_to_cache(Jobs(SessionA, o1), [], #{}),
+    ?assertEqual([SessionA], Keys1),
+    {Keys2, Cache2} = add_jobs_to_cache(Jobs(SessionB, o2), Keys1, Cache1),
+    ?assertEqual([SessionB, SessionA], Keys2),
+    %% The pool returns to session A, so its jobs are the ones served again.
+    {Keys3, Cache3} = add_jobs_to_cache(Jobs(SessionA, o3), Keys2, Cache2),
+    ?assertEqual([SessionA, SessionB], Keys3),
+    ?assertMatch(#jobs{ jobs = [#job{ output = o3 }], next_seed = a },
+                 get_jobs(o1, Keys3, Cache3)),
+    %% A third session evicts the least recent one with its jobs.
+    {Keys4, Cache4} = add_jobs_to_cache(Jobs(SessionC, o4), Keys3, Cache3),
+    ?assertEqual([SessionC, SessionA], Keys4),
+    ?assertEqual(lists:sort([SessionA, SessionC]), lists:sort(maps:keys(Cache4))).
 
 process_partial_solution_test_() ->
     ar_test_node:test_with_all_nodes_mocked([
@@ -803,6 +839,9 @@ test_process_partial_solution() ->
 
                  {"Bad partition number",
                   #mining_solution{ partition_number = 1, poa1 = PoA },
+                  #partial_solution_response{ status = <<"rejected_bad_poa">> }},
+                 {"Bad partition number 2",
+                  #mining_solution{ partition_number = -1, poa1 = PoA },
                   #partial_solution_response{ status = <<"rejected_bad_poa">> }},
                  {"Bad nonce",
                   #mining_solution{ poa1 = PoA,
@@ -972,10 +1011,13 @@ test_process_solution() ->
     Zero48 = << 0:(48*8) >>,
     C = << 0:(262144 * 8) >>,
     H0 = ar_block:compute_h0(Zero, 0, Zero48, Zero, 0),
-    {_H1, Preimage1} = ar_block:compute_h1(H0, 1, C),
+    {H1, Preimage1} = ar_block:compute_h1(H0, 1, C),
     SolutionH = ar_block:compute_solution_h(H0, Preimage1),
-    {RecallRange1Start, _RecallRange2Start} = ar_block:get_recall_range(H0, 0, 1),
+    {_H2, Preimage2} = ar_block:compute_h2(H1, C, H0),
+    SolutionH2 = ar_block:compute_solution_h(H0, Preimage2),
+    {RecallRange1Start, RecallRange2Start} = ar_block:get_recall_range(H0, 0, 1),
     RecallByte1 = RecallRange1Start + 1 * ?DATA_CHUNK_SIZE,
+    RecallByte2 = RecallRange2Start + 1 * ?DATA_CHUNK_SIZE,
     PoA = #poa{ chunk = C },
     TestCases = [
                  {"VDF not found",
@@ -1026,6 +1068,15 @@ test_process_solution() ->
                                     recall_byte1 = RecallByte1,
                                     poa1 = PoA#poa{ tx_path = << 0:(2176 * 8) >>,
                                                     data_path = << 0:(349504 * 8) >> }},
+                  noreply},
+                 {"Accepted two chunks",
+                  #mining_solution{ next_seed = << 4:(48*8) >>, nonce = 1, solution_hash = SolutionH2,
+                                    preimage = Preimage2, partition_upper_bound = 1,
+                                    recall_byte1 = RecallByte1, recall_byte2 = RecallByte2,
+                                    poa1 = PoA#poa{ tx_path = << 0:(2176 * 8) >>,
+                                                    data_path = << 0:(349504 * 8) >> },
+                                    poa2 = PoA#poa{ tx_path = << 0:(2176 * 8) >>,
+                                                    data_path = << 0:(349504 * 8) >> }},
                   noreply}
                 ],
     lists:foreach(
@@ -1034,4 +1085,13 @@ test_process_solution() ->
               ?assertEqual(ExpectedReply, process_partial_solution(Solution, Ref), Title)
       end,
       TestCases
-     ).
+     ),
+    %% The proof caches carry the arguments of ar_poa:validate/1, including the
+    %% sub-chunk index (-1 without a packing difficulty).
+    Cache = fun(RecallByte) ->
+                    {{10, RecallByte, << 1:256 >>, 100, {spora_2_6, Zero}, -1}, << 2:256 >>}
+            end,
+    ?assert(meck:called(ar_node_worker, found_solution,
+                        ['_', '_', Cache(RecallByte1), undefined])),
+    ?assert(meck:called(ar_node_worker, found_solution,
+                        ['_', '_', Cache(RecallByte1), Cache(RecallByte2)])).

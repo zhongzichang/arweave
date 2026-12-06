@@ -65,7 +65,7 @@ handle_cast({poll, Ref}, #state{ ref = Ref, peer = Peer } = State) ->
     end,
     case ar_http_iface_client:get_recent_hash_list_diff(Peer, HL) of
         {ok, in_sync} ->
-            arweave_util:cast_after(polling_frequency_ms(), self(), {poll, Ref}),
+            ar_util:cast_after(polling_frequency_ms(), self(), {poll, Ref}),
             {noreply, State};
         {ok, {H, TXIDs, BlocksOnTop}} ->
             case ar_ignore_registry:member({poller_worker, H})
@@ -91,38 +91,32 @@ handle_cast({poll, Ref}, #state{ ref = Ref, peer = Peer } = State) ->
                                 false ->
                                     ok
                             end,
-                            case collect_missing_transactions(B#block.txs) of
-                                {ok, TXs} ->
-                                    B2 = B#block{ txs = TXs },
-                                    ar_ignore_registry:remove_ref({poller_worker, H}, IgnoreRef),
-                                    gen_server:cast(ar_poller, {block, Peer, B2, TimeMicroseconds}),
-                                    ok;
-                                failed ->
-                                    ?LOG_WARNING([{event, failed_to_get_block_txs_from_peer},
-                                                  {block, arweave_util:encode(H)},
-                                                  {peer, arweave_util:format_peer(Peer)},
-                                                  {tx_count, length(B#block.txs)}]),
-                                    ok
-                            end;
+                            B2 = collect_missing_transactions(B),
+                            ar_ignore_registry:remove_ref({poller_worker, H},
+                                                          IgnoreRef),
+                            gen_server:cast(ar_poller, {block, Peer, B2,
+                                                        TimeMicroseconds}),
+                            ok;
                         Error ->
                             ar_ignore_registry:remove_ref({poller_worker, H}, IgnoreRef),
                             ?LOG_DEBUG([{event, failed_to_fetch_block},
-                                        {peer, arweave_util:format_peer(Peer)},
-                                        {block, arweave_util:encode(H)},
+                                        {peer,
+                                            arweave_lib_util:format_peer(Peer)},
+                                        {block, arweave_lib_util:encode(H)},
                                         {error, io_lib:format("~p", [Error])}]),
                             ok
                     end
             end,
-            arweave_util:cast_after(polling_frequency_ms(), self(), {poll, Ref}),
+            ar_util:cast_after(polling_frequency_ms(), self(), {poll, Ref}),
             {noreply, State};
         {error, not_found} ->
-            ?LOG_DEBUG([{event, peer_out_of_sync}, {peer, arweave_util:format_peer(Peer)}]),
+            ?LOG_DEBUG([{event, peer_out_of_sync}, {peer, arweave_lib_util:format_peer(Peer)}]),
             gen_server:cast(ar_poller, {peer_out_of_sync, Peer}),
             {noreply, State#state{ pause = true }};
         {error, Reason} ->
             ar_http_iface_client:log_failed_request(Reason,
                                                     [{event, failed_to_get_recent_hash_list_diff},
-                                                     {peer, arweave_util:format_peer(Peer)},
+                                                     {peer, arweave_lib_util:format_peer(Peer)},
                                                      {reason, io_lib:format("~p", [Reason])}]),
             {noreply, State#state{ pause = true }}
     end;
@@ -161,6 +155,13 @@ handle_info({gun_up, _, http}, State) ->
 handle_info({gun_error, _ConnPid, _StreamRef, {badstate, _Reason}}, State) ->
     {noreply, State};
 
+%% The peer replied before reading the whole request body (e.g. 208 for
+%% something it already has) and reset the stream; gun reports the reset
+%% after the reply was already returned.
+handle_info({gun_error, _ConnPid, _StreamRef,
+        {stream_error, no_error, _Reason}}, State) ->
+    {noreply, State};
+
 handle_info(Info, State) ->
     ?LOG_WARNING([{event, unhandled_info}, {info, Info}]),
     {noreply, State}.
@@ -188,16 +189,22 @@ get_missing_tx_indices(TXIDs) ->
 get_missing_tx_indices([], _N) ->
     [];
 get_missing_tx_indices([TXID | TXIDs], N) ->
-    case ar_mempool:has_tx(TXID) of
-        true ->
-            get_missing_tx_indices(TXIDs, N + 1);
-        false ->
-            [N | get_missing_tx_indices(TXIDs, N + 1)]
+    case ar_mempool:get_tx(TXID) of
+        not_found ->
+            [N | get_missing_tx_indices(TXIDs, N + 1)];
+        TX ->
+            %% Always ask for ECDSA transactions.
+            case ar_tx:is_ecdsa_tx(TX) of
+                true ->
+                    [N | get_missing_tx_indices(TXIDs, N + 1)];
+                false ->
+                    get_missing_tx_indices(TXIDs, N + 1)
+            end
     end.
 
 slow_block_application_warning(N) ->
     ar_mining_stats:pause_performance_reports(60000),
-    arweave_util:terminal_clear(),
+    ar_util:terminal_clear(),
     ar:console("WARNING: there are more than ~B not yet validated blocks on the longest chain."
                " Please, double-check if you are in sync with the network and make sure your "
                "CPU computes VDF fast enough or you are connected to a VDF server."
@@ -218,28 +225,31 @@ warning(Peer, Event) ->
                     fork ->
                         "is on a fork branching off of our fork 5 or more blocks behind"
                 end,
-            arweave_util:terminal_clear(),
+            ar_util:terminal_clear(),
             ar:console("WARNING: peer ~s ~s. "
                        "Please, double-check if you are in sync with the network and "
                        "make sure your CPU computes VDF fast enough or you are connected "
                        "to a VDF server.~nThe node may be still mining, but console performance "
                        "reports are temporarily paused.~n~n",
-                       [arweave_util:format_peer(Peer), EventMessage])
+                       [arweave_lib_util:format_peer(Peer), EventMessage])
     end.
 
-collect_missing_transactions([#tx{} = TX | TXs]) ->
-    case collect_missing_transactions(TXs) of
-        failed ->
-            failed;
-        {ok, TXs2} ->
-            {ok, [TX | TXs2]}
-    end;
-collect_missing_transactions([TXID | TXs]) ->
+%% @doc Take the block transactions from the mempool unless their headers come
+%% from the block. ar_node_worker fetches the ones left as identifiers.
+collect_missing_transactions(B) ->
+    B#block{ txs = [collect_missing_transaction(TX) || TX <- B#block.txs] }.
+
+collect_missing_transaction(#tx{} = TX) ->
+    TX;
+collect_missing_transaction(TXID) ->
     case ar_mempool:get_tx(TXID) of
         not_found ->
-            failed;
+            TXID;
         TX ->
-            collect_missing_transactions([TX | TXs])
-    end;
-collect_missing_transactions([]) ->
-    {ok, []}.
+            case ar_tx:is_ecdsa_tx(TX) of
+                true ->
+                    TXID;
+                false ->
+                    TX
+            end
+    end.

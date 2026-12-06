@@ -7,7 +7,8 @@
 -export([send_tx_json/3, send_tx_json/4, send_tx_binary/3, send_tx_binary/4]).
 -export([send_block_json/3, send_block_binary/3, send_block_binary/4,
          send_block_announcement/2,
-         get_block/3, get_tx/2, get_txs/2, get_tx_from_remote_peers/3,
+         get_block/3, get_tx/2, get_txs/2, get_tx_from_remote_peer/3,
+         get_tx_from_remote_peers/3,
          get_tx_data/2, get_wallet_list_chunk/2, get_wallet_list_chunk/3,
          add_peer/1, get_info/1, get_info/2, get_peers/1,
          get_time/2, get_height/1, get_block_index/3,
@@ -22,22 +23,23 @@
          get_pool_cm_jobs/2, post_pool_cm_jobs/2,
          post_cm_partition_table_to_pool/2, get_data_roots/2]).
 -export([get_block_shadow/2, get_block_shadow/3, get_block_shadow/4]).
+-export([get_ecdsa_settled_state/1, get_ecdsa_settled_chunk/2]).
 -export([log_failed_request/2]).
-
-%% -- Testing exports
--export([get_tx_from_remote_peer/3]).
-%% -- End of testing exports
 
 -include("ar.hrl").
 -include_lib("arweave_config/include/arweave_config.hrl").
--include("ar_consensus.hrl").
 -include("ar_data_sync.hrl").
--include("ar_sync_buckets.hrl").
--include("ar_data_discovery.hrl").
+-include_lib("arweave/include/ar_sync_buckets.hrl").
+-include_lib("arweave_sync/include/arweave_sync.hrl").
 -include("ar_mining.hrl").
 -include("ar_wallets.hrl").
+-include("ar_ecdsa_settled.hrl").
 -include("ar_pool.hrl").
+-include("ar_peers.hrl").
 -include_lib("eunit/include/eunit.hrl").
+
+%% The longest peer address we accept: "255.255.255.255:65535".
+-define(MAX_PEER_ADDRESS_LEN, 21).
 
 %%--------------------------------------------------------------------
 %% @doc Send a JSON-encoded transaction to the given Peer with default
@@ -86,7 +88,7 @@ send_tx_json(Peer, TXID, Bin, Opts) ->
                   method => post,
                   peer => Peer,
                   path => "/tx",
-                  headers => add_header(<<"arweave-tx-id">>, arweave_util:encode(TXID), p2p_headers()),
+                  headers => add_header(<<"arweave-tx-id">>, arweave_lib_util:encode(TXID), p2p_headers()),
                   body => Bin,
                   connect_timeout => ConnectTimeout * 1000,
                   timeout => Timeout * 1000
@@ -112,7 +114,7 @@ send_tx_binary(Peer, TXID, Bin, Opts) ->
                   method => post,
                   peer => Peer,
                   path => "/tx2",
-                  headers => add_header(<<"arweave-tx-id">>, arweave_util:encode(TXID), p2p_headers()),
+                  headers => add_header(<<"arweave-tx-id">>, arweave_lib_util:encode(TXID), p2p_headers()),
                   body => Bin,
                   connect_timeout => ConnectTimeout * 1000,
                   timeout => Timeout * 1000
@@ -135,7 +137,7 @@ send_block_json(Peer, H, Payload) ->
                   method => post,
                   peer => Peer,
                   path => "/block",
-                  headers => add_header(<<"arweave-block-hash">>, arweave_util:encode(H), p2p_headers()),
+                  headers => add_header(<<"arweave-block-hash">>, arweave_lib_util:encode(H), p2p_headers()),
                   body => Payload,
                   connect_timeout => 5000,
                   timeout => 120 * 1000
@@ -146,7 +148,7 @@ send_block_binary(Peer, H, Payload) ->
     send_block_binary(Peer, H, Payload, undefined).
 
 send_block_binary(Peer, H, Payload, RecallByte) ->
-    Headers = add_header(<<"arweave-block-hash">>, arweave_util:encode(H), p2p_headers()),
+    Headers = add_header(<<"arweave-block-hash">>, arweave_lib_util:encode(H), p2p_headers()),
     %% The way of informing the recipient about the recall byte used before the fork
     %% 2.6. Since the fork 2.6 blocks have a "recall_byte" field.
     Headers2 = case RecallByte of undefined -> Headers; _ ->
@@ -178,11 +180,11 @@ get_block(Peer, H, TXIndices) ->
                                ar_http:req(#{
                                              method => get,
                                              peer => Peer,
-                                             path => "/block2/hash/" ++ binary_to_list(arweave_util:encode(H)),
+                                             path => "/block2/hash/" ++ binary_to_list(arweave_lib_util:encode(H)),
                                              headers => p2p_headers(),
                                              connect_timeout => 1000,
                                              timeout => 15 * 1000,
-                                             body => arweave_util:encode_list_indices(TXIndices),
+                                             body => arweave_lib_util:encode_list_indices(TXIndices),
                                              limit => ?MAX_BODY_SIZE
                                             })) of
         not_found ->
@@ -240,9 +242,9 @@ get_block_path({ID, _, _}, Encoding) ->
 get_block_path(ID, Encoding) when is_binary(ID) ->
     case Encoding of
         binary ->
-            "/block2/hash/" ++ binary_to_list(arweave_util:encode(ID));
+            "/block2/hash/" ++ binary_to_list(arweave_lib_util:encode(ID));
         json ->
-            "/block/hash/" ++ binary_to_list(arweave_util:encode(ID))
+            "/block/hash/" ++ binary_to_list(arweave_lib_util:encode(ID))
     end;
 get_block_path(ID, Encoding) when is_integer(ID) ->
     case Encoding of
@@ -259,13 +261,14 @@ get_wallet_list_chunk(Peers, H) ->
 get_wallet_list_chunk([], _H, _Cursor) ->
     {error, not_found};
 get_wallet_list_chunk([Peer | Peers], H, Cursor) ->
-    BasePath = "/wallet_list/" ++ binary_to_list(arweave_util:encode(H)),
+    BasePath = "/wallet_list/" ++ binary_to_list(arweave_lib_util:encode(H)),
     Path =
         case Cursor of
             start ->
                 BasePath;
             _ ->
-                BasePath ++ "/" ++ binary_to_list(arweave_util:encode(Cursor))
+                BasePath ++ "/"
+                    ++ binary_to_list(arweave_lib_util:encode(Cursor))
         end,
     Response =
         ar_http:req(#{
@@ -293,6 +296,64 @@ get_wallet_list_chunk([Peer | Peers], H, Cursor) ->
             get_wallet_list_chunk(Peers, H, Cursor)
     end.
 
+%% @doc Return {ok, {Height, BH, Count, XOR}} describing the peer's ECDSA
+%% settled set.
+get_ecdsa_settled_state(Peer) ->
+    Response =
+        ar_http:req(#{
+                      method => get,
+                      peer => Peer,
+                      path => "/ecdsa_settled",
+                      headers => p2p_headers(),
+                      limit => 1024,
+                      timeout => 10 * 1000,
+                      connect_timeout => 1000
+                     }),
+    case Response of
+        {ok, {{<<"200">>, _}, _, Body, _, _}} ->
+            parse_ecdsa_settled_state(Body);
+        _ ->
+            {error, Response}
+    end.
+
+parse_ecdsa_settled_state(Body) ->
+    case catch jiffy:decode(Body, [return_maps]) of
+        #{ <<"height">> := Height, <<"indep_hash">> := EncodedBH,
+                <<"count">> := Count, <<"xor_checksum">> := EncodedXOR }
+                when is_integer(Height), Height >= -1, is_integer(Count),
+                    Count >= 0 ->
+            case {arweave_lib_util:safe_decode(EncodedBH),
+                    arweave_lib_util:safe_decode(EncodedXOR)} of
+                {{ok, BH}, {ok, << XOR:256 >>}} ->
+                    {ok, {Height, BH, Count, XOR}};
+                _ ->
+                    {error, invalid_ecdsa_settled_state}
+            end;
+        _ ->
+            {error, invalid_ecdsa_settled_state}
+    end.
+
+%% @doc Return {ok, Entries} with the {TXID, Height, Hash} entries of the
+%% peer's ECDSA settled set with identifiers bigger than Cursor.
+get_ecdsa_settled_chunk(Peer, Cursor) ->
+    Response =
+        ar_http:req(#{
+                      method => get,
+                      peer => Peer,
+                      path => "/ecdsa_settled/"
+                          ++ binary_to_list(arweave_lib_util:encode(Cursor)),
+                      headers => p2p_headers(),
+                      limit => ?MAX_SERIALIZED_ECDSA_SETTLED_CHUNK_SIZE,
+                      timeout => 30 * 1000,
+                      connect_timeout => 1000
+                     }),
+    case Response of
+        {ok, {{<<"200">>, _}, _, Body, _, _}} ->
+            ar_ecdsa_settled:parse_chunk(Body);
+        _ ->
+            {error, Response}
+    end.
+
 get_block_index(Peer, Start, End) ->
     get_block_index(Peer, Start, End, binary).
 
@@ -304,7 +365,7 @@ get_block_index(Peer, Start, End, Encoding) ->
                        method => get,
                        peer => Peer,
                        path => Root ++ StartList ++ "/" ++ EndList,
-                       timeout => 20000,
+                       timeout => 40_000,
                        connect_timeout => 5000,
                        headers => p2p_headers()
                       }) of
@@ -346,7 +407,7 @@ get_sync_record(Peer) ->
                                               peer => Peer,
                                               method => get,
                                               path => "/data_sync_record",
-                                              timeout => 30 * 1000,
+                                              timeout => ?DATA_SYNC_RECORD_TIMEOUT_MS,
                                               connect_timeout => 2000,
                                               limit => ?MAX_ETF_SYNC_RECORD_SIZE,
                                               headers => Headers
@@ -359,7 +420,7 @@ get_sync_record(Peer, Start, Limit) ->
                                               method => get,
                                               path => "/data_sync_record/" ++ integer_to_list(Start) ++ "/"
                                               ++ integer_to_list(Limit),
-                                              timeout => 30 * 1000,
+                                              timeout => ?DATA_SYNC_RECORD_TIMEOUT_MS,
                                               connect_timeout => 5000,
                                               limit => ?MAX_ETF_SYNC_RECORD_SIZE,
                                               headers => Headers
@@ -372,7 +433,7 @@ get_sync_record(Peer, Start, End, Limit) ->
                                               method => get,
                                               path => "/data_sync_record/" ++ integer_to_list(Start) ++ "/"
                                               ++ integer_to_list(End) ++ "/" ++ integer_to_list(Limit),
-                                              timeout => 30 * 1000,
+                                              timeout => ?DATA_SYNC_RECORD_TIMEOUT_MS,
                                               connect_timeout => 5000,
                                               limit => ?MAX_ETF_SYNC_RECORD_SIZE,
                                               headers => Headers
@@ -409,7 +470,7 @@ get_chunk_binary(Peer, Offset, RequestedPacking) ->
                              peer => Peer,
                              method => get,
                              path => "/chunk2/" ++ integer_to_binary(Offset),
-                             timeout => 120 * 1000,
+                             timeout => ?FETCH_TIMEOUT_MS,
                              connect_timeout => 5000,
                              limit => ?MAX_SERIALIZED_CHUNK_PROOF_SIZE,
                              headers => p2p_headers() ++ Headers
@@ -418,7 +479,7 @@ get_chunk_binary(Peer, Offset, RequestedPacking) ->
       http_client_get_chunk_duration_seconds,
       [
        arweave_metrics:get_status_class(Response),
-       arweave_util:format_peer(Peer)
+       arweave_lib_util:format_peer(Peer)
       ],
       erlang:monotonic_time() - StartTime),
 
@@ -432,7 +493,7 @@ get_mempool([Peer | Peers]) ->
             {{ok, TXIDs}, Peer};
         {error, Error} ->
             log_failed_request(Error, [{event, failed_to_get_mempool_txids_from_peer},
-                                       {peer, arweave_util:format_peer(Peer)},
+                                       {peer, arweave_lib_util:format_peer(Peer)},
                                        {error, io_lib:format("~p", [Error])}]),
             get_mempool(Peers -- [Peer])
     end;
@@ -442,7 +503,7 @@ get_mempool(Peer) ->
                                           peer => Peer,
                                           method => get,
                                           path => "/tx/pending",
-                                          timeout => 5 * 1000,
+                                          timeout => 10 * 1000,
                                           connect_timeout => 500,
                                           %% Sufficient for a JSON-encoded list of the transaction identifiers
                                           %% from a mempool with 250 MiB worth of transaction headers with no data.
@@ -507,12 +568,12 @@ get_reward_history([Peer | Peers], B, ExpectedRewardHistoryHashes) ->
     ExpectedLength = ar_rewards:buffered_reward_history_length(Height),
     DoubleCheckLength = ar_rewards:expected_hashes_length(Height),
     true = length(ExpectedRewardHistoryHashes) == min(
-                                                    Height - ar_fork:height_2_6() + 1,
+                                                    Height - arweave_lib_constants:height_2_6() + 1,
                                                     DoubleCheckLength),
     case ar_http:req(#{
                        peer => Peer,
                        method => get,
-                       path => "/reward_history/" ++ binary_to_list(arweave_util:encode(H)),
+                       path => "/reward_history/" ++ binary_to_list(arweave_lib_util:encode(H)),
                        timeout => 30000,
                        headers => p2p_headers()
                       }) of
@@ -523,31 +584,31 @@ get_reward_history([Peer | Peers], B, ExpectedRewardHistoryHashes) ->
                                                                    ExpectedRewardHistoryHashes) of
                         true ->
                             ?LOG_DEBUG([
-                                        {event, received_valid_reward_history},
-                                        {peer, arweave_util:format_peer(Peer)},
-                                        {height, Height},
-                                        {expected_length, ExpectedLength},
-                                        {length, length(RewardHistory)}
-                                       ]),
+                                {event, received_valid_reward_history},
+                                {peer, arweave_lib_util:format_peer(Peer)},
+                                {height, Height},
+                                {expected_length, ExpectedLength},
+                                {length, length(RewardHistory)}
+                            ]),
                             {ok, RewardHistory};
                         false ->
                             ?LOG_WARNING([{event, received_invalid_reward_history},
-                                          {peer, arweave_util:format_peer(Peer)}]),
+                                          {peer, arweave_lib_util:format_peer(Peer)}]),
                             get_reward_history(Peers, B, ExpectedRewardHistoryHashes)
                     end;
                                                 % {ok, L} ->
                                                 %   ?LOG_WARNING([{event, received_reward_history_of_unexpected_length},
                                                 %           {expected_length, ExpectedLength}, {received_length, length(L)},
-                                                %           {peer, arweave_util:format_peer(Peer)}]),
+                                                %           {peer, arweave_lib_util:format_peer(Peer)}]),
                                                 %   get_reward_history(Peers, B, ExpectedRewardHistoryHashes);
                 {error, _} ->
                     ?LOG_WARNING([{event, failed_to_parse_reward_history},
-                                  {peer, arweave_util:format_peer(Peer)}]),
+                                  {peer, arweave_lib_util:format_peer(Peer)}]),
                     get_reward_history(Peers, B, ExpectedRewardHistoryHashes)
             end;
         Reply ->
             ?LOG_WARNING([{event, failed_to_fetch_reward_history},
-                          {peer, arweave_util:format_peer(Peer)},
+                          {peer, arweave_lib_util:format_peer(Peer)},
                           {reply, io_lib:format("~p", [Reply])}]),
             get_reward_history(Peers, B, ExpectedRewardHistoryHashes)
     end;
@@ -556,16 +617,16 @@ get_reward_history([], _B, _RewardHistoryHashes) ->
 
 get_block_time_history([Peer | Peers], B, ExpectedBlockTimeHistoryHashes) ->
     #block{ height = Height, indep_hash = H } = B,
-    Fork_2_7 = ar_fork:height_2_7(),
+    Fork_2_7 = arweave_lib_constants:height_2_7(),
     true = Height >= Fork_2_7,
     ExpectedLength = min(Height - Fork_2_7 + 1,
-                         ar_block_time_history:history_length() + ar_block:get_consensus_window_size()),
+                         ar_block_time_history:history_length() + arweave_lib_constants:get_consensus_window_size()),
     true = length(ExpectedBlockTimeHistoryHashes) == min(Height - Fork_2_7 + 1,
-                                                         ar_block:get_consensus_window_size()),
+                                                         arweave_lib_constants:get_consensus_window_size()),
     case ar_http:req(#{
                        peer => Peer,
                        method => get,
-                       path => "/block_time_history/" ++ binary_to_list(arweave_util:encode(H)),
+                       path => "/block_time_history/" ++ binary_to_list(arweave_lib_util:encode(H)),
                        timeout => 30000,
                        headers => p2p_headers()
                       }) of
@@ -578,22 +639,22 @@ get_block_time_history([Peer | Peers], B, ExpectedBlockTimeHistoryHashes) ->
                             {ok, BlockTimeHistory};
                         false ->
                             ?LOG_WARNING([{event, received_invalid_block_time_history},
-                                          {peer, arweave_util:format_peer(Peer)}]),
+                                          {peer, arweave_lib_util:format_peer(Peer)}]),
                             get_block_time_history(Peers, B, ExpectedBlockTimeHistoryHashes)
                     end;
                 {ok, L} ->
                     ?LOG_WARNING([{event, received_block_time_history_of_unexpected_length},
                                   {expected_length, ExpectedLength}, {received_length, length(L)},
-                                  {peer, arweave_util:format_peer(Peer)}]),
+                                  {peer, arweave_lib_util:format_peer(Peer)}]),
                     get_block_time_history(Peers, B, ExpectedBlockTimeHistoryHashes);
                 {error, _} ->
                     ?LOG_WARNING([{event, failed_to_parse_block_time_history},
-                                  {peer, arweave_util:format_peer(Peer)}]),
+                                  {peer, arweave_lib_util:format_peer(Peer)}]),
                     get_block_time_history(Peers, B, ExpectedBlockTimeHistoryHashes)
             end;
         Reply ->
             ?LOG_WARNING([{event, failed_to_fetch_block_time_history},
-                          {peer, arweave_util:format_peer(Peer)},
+                          {peer, arweave_lib_util:format_peer(Peer)},
                           {reply, io_lib:format("~p", [Reply])}]),
             get_block_time_history(Peers, B, ExpectedBlockTimeHistoryHashes)
     end;
@@ -700,11 +761,11 @@ cm_h2_send(Peer, Candidate) ->
     handle_cm_noop_response(ar_http:req(Req)).
 
 cm_publish_send(Peer, Solution) ->
-    ?LOG_DEBUG([{event, cm_publish_send}, {peer, arweave_util:format_peer(Peer)},
-                {solution, arweave_util:encode(Solution#mining_solution.solution_hash)},
+    ?LOG_DEBUG([{event, cm_publish_send}, {peer, arweave_lib_util:format_peer(Peer)},
+                {solution, arweave_lib_util:encode(Solution#mining_solution.solution_hash)},
                 {step_number, Solution#mining_solution.step_number},
                 {start_interval_number, Solution#mining_solution.start_interval_number},
-                {seed, arweave_util:encode(Solution#mining_solution.seed)}]),
+                {seed, arweave_lib_util:encode(Solution#mining_solution.seed)}]),
     JSON = ar_serialize:jsonify(ar_serialize:solution_to_json_struct(Solution)),
     Req = build_cm_or_pool_request(post, Peer, "/coordinated_mining/publish", JSON),
     handle_cm_noop_response(ar_http:req(Req)).
@@ -713,7 +774,7 @@ cm_publish_send(Peer, Solution) ->
 get_jobs(Peer, PrevOutput) ->
     arweave_metrics:counter_inc(pool_job_request_count),
     Req = build_cm_or_pool_request(
-            get, Peer, "/jobs/" ++ binary_to_list(arweave_util:encode(PrevOutput))),
+            get, Peer, "/jobs/" ++ binary_to_list(arweave_lib_util:encode(PrevOutput))),
     handle_get_jobs_response(ar_http:req(Req)).
 
 %% @doc Post the partial solution to the pool or coordinated mining exit peer.
@@ -752,8 +813,7 @@ post_cm_partition_table_to_pool(Peer, Payload) ->
                                                         connect_timeout => 2000
                                                        })).
 
-%% @doc Fetch data_root metadata for the block that starts at or before the given offset,
-%% and validate it against the local block index. Also recompute the TXRoot from entries.
+%% @doc Fetch data_root metadata for the block that starts at or before the given offset.
 get_data_roots(Peer, Offset) ->
     Path = "/data_roots/" ++ integer_to_list(Offset),
     Response = ar_http:req(#{
@@ -764,18 +824,18 @@ get_data_roots(Peer, Offset) ->
                              connect_timeout => 2000,
                              headers => p2p_headers()
                             }),
-    handle_get_data_roots_response(Response, Offset).
+    handle_get_data_roots_response(Response).
 
-handle_get_data_roots_response({ok, {{<<"200">>, _}, _, Body, _, _}}, Offset) ->
+handle_get_data_roots_response({ok, {{<<"200">>, _}, _, Body, _, _}}) ->
     case ar_serialize:binary_to_data_roots(Body) of
-        {ok, {TXRoot, BlockSize, DataRootEntries}} ->
-            ar_data_roots:validate_data_roots(TXRoot, BlockSize, DataRootEntries, Offset);
+        {ok, DataRoots} ->
+            {ok, DataRoots};
         _ ->
             {error, invalid_response}
     end;
-handle_get_data_roots_response({ok, {{<<"404">>, _}, _, _, _, _}}, _Offset) ->
+handle_get_data_roots_response({ok, {{<<"404">>, _}, _, _, _, _}}) ->
     {error, not_found};
-handle_get_data_roots_response(Other, _Offset) ->
+handle_get_data_roots_response(Other) ->
     {error, Other}.
 
 get_peer_and_path_from_url(URL) ->
@@ -860,24 +920,24 @@ handle_get_jobs_response(Reply) ->
     {error, Reply}.
 
 handle_sync_record_response({ok, {{<<"200">>, _}, _, Body, _, _}}) ->
-    ar_intervals:safe_from_etf(Body);
+    arweave_lib_intervals:safe_from_etf(Body);
 handle_sync_record_response({ok, {{<<"429">>, _}, _, _, _, _}}) ->
     {error, too_many_requests};
 handle_sync_record_response(Reply) ->
     {error, Reply}.
 
 handle_sync_record_response({ok, {{<<"200">>, _}, _, Body, _, _}}, Start, Limit) ->
-    case ar_intervals:safe_from_etf(Body) of
+    case arweave_lib_intervals:safe_from_etf(Body) of
         {ok, Intervals} ->
-            case ar_intervals:count(Intervals) > Limit of
+            case arweave_lib_intervals:count(Intervals) > Limit of
                 true ->
                     {error, too_many_intervals};
                 false ->
-                    case ar_intervals:is_empty(Intervals) of
+                    case arweave_lib_intervals:is_empty(Intervals) of
                         true ->
                             {ok, Intervals};
                         false ->
-                            case element(1, ar_intervals:smallest(Intervals)) < Start of
+                            case element(1, arweave_lib_intervals:smallest(Intervals)) < Start of
                                 true ->
                                     {error, intervals_do_not_match_cursor};
                                 false ->
@@ -939,6 +999,9 @@ handle_chunk_response({ok, {{<<"200">>, _}, _, Body, Start, End}}, RequestedPack
         {ok, #{ packing := Packing } = Proof} ->
             CheckPacking =
                 case RequestedPacking of
+                    _ when Packing == unpacked_padded ->
+                        %% An intermediate storage format no node serves.
+                        false;
                     any ->
                         true;
                     Packing ->
@@ -960,7 +1023,7 @@ handle_chunk_response({ok, {{<<"200">>, _}, _, Body, Start, End}}, RequestedPack
                     ?LOG_WARNING([{event, peer_served_proof_with_wrong_packing},
                                   {requested_packing, ar_serialize:encode_packing(RequestedPacking, false)},
                                   {got_packing, ar_serialize:encode_packing(Packing, false)},
-                                  {peer, arweave_util:format_peer(Peer)}]),
+                                  {peer, arweave_lib_util:format_peer(Peer)}]),
                     {error, wrong_packing}
             end
     end;
@@ -980,7 +1043,7 @@ handle_mempool_response({ok, {{<<"200">>, _}, _, Body, _, _}}, Peer) ->
                 fun    (_, {error, Reason}) ->
                         {error, Reason};
                     (EncodedTXID, {ok, Acc}) ->
-                        case arweave_util:safe_decode(EncodedTXID) of
+                        case arweave_lib_util:safe_decode(EncodedTXID) of
                             {ok, TXID} when byte_size(TXID) /= 32 ->
                                 ?LOG_WARNING([{event, failed_to_parse_peer_mempool},
                                     {reason, invalid_txid},
@@ -1063,7 +1126,7 @@ decode_hash_list(HL) ->
     decode_hash_list(HL, []).
 
 decode_hash_list([H | HL], DecodedHL) ->
-    case arweave_util:safe_decode(H) of
+    case arweave_lib_util:safe_decode(H) of
         {ok, DecodedH} ->
             decode_hash_list(HL, [DecodedH | DecodedHL]);
         Error ->
@@ -1148,7 +1211,7 @@ get_txs(Peers, B) ->
 get_txs(_Height, _Peers, [], TXs, _TotalSize) ->
     {ok, lists:reverse(TXs)};
 get_txs(Height, Peers, [TXID | Rest], TXs, TotalSize) ->
-    Fork_2_0 = ar_fork:height_2_0(),
+    Fork_2_0 = arweave_lib_constants:height_2_0(),
     case get_tx(Peers, TXID) of
         #tx{ format = 2 } = TX ->
             get_txs(Height, Peers, Rest, [TX | TXs], TotalSize);
@@ -1176,7 +1239,11 @@ get_tx(Peers, TXID) ->
         not_found ->
             get_tx_from_disk_or_peers(Peers, TXID);
         TX ->
-            TX
+            %% Look up ECDSA transactions in the storage or on the peers.
+            case ar_tx:is_ecdsa_tx(TX) of
+                true -> get_tx_from_disk_or_peers(Peers, TXID);
+                false -> TX
+            end
     end.
 
 get_tx_from_disk_or_peers(Peers, TXID) ->
@@ -1184,13 +1251,12 @@ get_tx_from_disk_or_peers(Peers, TXID) ->
         unavailable ->
             get_tx_from_peers(Peers, TXID, not_found);
         TX ->
-            case ar_storage:is_v1_denomination0_local_tx(TX) of
+            case ar_storage:needs_block_header(TX) of
                 true ->
-                    %% A deprecated format-1 transaction is only authoritative
-                    %% as carried by its block, so do not fall back to the local
-                    %% copy: report not_found and let the caller fetch it from a
-                    %% peer or retry, as ar_join:read_local_tx/1 does for the
-                    %% trail.
+                    %% The header comes from the block, so do not fall back
+                    %% to an unconfirmed local copy: report not_found and let
+                    %% the caller fetch it from a peer or retry, as
+                    %% ar_join:read_local_tx/2 does for the trail.
                     get_tx_from_peers(Peers, TXID, not_found);
                 false ->
                     TX
@@ -1238,8 +1304,8 @@ get_tx_from_remote_peer(Peer, TXID, RatePeer) ->
                 false ->
                     ?LOG_WARNING([
                                   {event, peer_served_invalid_tx},
-                                  {peer, arweave_util:format_peer(Peer)},
-                                  {tx, arweave_util:encode(TXID)}
+                                  {peer, arweave_lib_util:format_peer(Peer)},
+                                  {tx, arweave_lib_util:encode(TXID)}
                                  ]),
                     ar_peers:issue_warning(Peer, tx, invalid),
                     {error, invalid_tx};
@@ -1257,9 +1323,9 @@ get_tx_from_remote_peer(Peer, TXID, RatePeer) ->
     end.
 
 get_tx_path(TXID, json) ->
-    "/unconfirmed_tx/" ++ binary_to_list(arweave_util:encode(TXID));
+    "/unconfirmed_tx/" ++ binary_to_list(arweave_lib_util:encode(TXID));
 get_tx_path(TXID, binary) ->
-    "/unconfirmed_tx2/" ++ binary_to_list(arweave_util:encode(TXID)).
+    "/unconfirmed_tx2/" ++ binary_to_list(arweave_lib_util:encode(TXID)).
 
 %% @doc Retreive only the data associated with a transaction.
 %% The function must only be used when it is known that the transaction
@@ -1279,7 +1345,7 @@ get_tx_data(Peer, Hash) ->
         ar_http:req(#{
                       method => get,
                       peer => Peer,
-                      path => "/tx/" ++ binary_to_list(arweave_util:encode(Hash)) ++ "/data",
+                      path => "/tx/" ++ binary_to_list(arweave_lib_util:encode(Hash)) ++ "/data",
                       headers => p2p_headers(),
                       connect_timeout => 500,
                       timeout => 120 * 1000,
@@ -1289,7 +1355,7 @@ get_tx_data(Peer, Hash) ->
         {ok, {{<<"200">>, _}, _, <<>>, _, _}} ->
             unavailable;
         {ok, {{<<"200">>, _}, _, EncodedData, _, _}} ->
-            case arweave_util:safe_decode(EncodedData) of
+            case arweave_lib_util:safe_decode(EncodedData) of
                 {ok, Data} ->
                     Data;
                 {error, invalid} ->
@@ -1337,13 +1403,18 @@ get_info(Peer) ->
                      })
     of
         {ok, {{<<"200">>, _}, _, JSON, _, _}} ->
-            case ar_serialize:json_decode(JSON, [return_maps]) of
-                {ok, JsonMap} ->
-                    JsonMap;
-                {error, _} ->
-                    info_unavailable
-            end;
+            decode_info(JSON);
         _ -> info_unavailable
+    end.
+
+%% @doc Decode a /info response body, returning info_unavailable unless it is
+%% a JSON object.
+decode_info(JSON) ->
+    case ar_serialize:json_decode(JSON, [return_maps]) of
+        {ok, Info} when is_map(Info) ->
+            Info;
+        _ ->
+            info_unavailable
     end.
 
 %% @doc Return a list of parsed peer IPs for a remote server.
@@ -1360,12 +1431,65 @@ get_peers(Peer) ->
                               timeout => 2 * 1000
                              }),
             PeerArray = ar_serialize:dejsonify(Body),
-            PeersList = lists:map(fun arweave_util:parse_peer/1, PeerArray),
+            PeersList = parse_peer_list(PeerArray),
             lists:flatten(PeersList)
         end
     catch _:_ -> unavailable
     end.
 
+
+%% @doc Parse external list of peer addresses
+parse_peer_list(PeerArray) ->
+    parse_peer_list(PeerArray, ?MAX_PEER_DISCOVERY_LIST_LEN, []).
+
+parse_peer_list(_PeerArray, 0, Acc) ->
+    lists:reverse(Acc);
+parse_peer_list([], _Left, Acc) ->
+    lists:reverse(Acc);
+parse_peer_list([RawPeer | PeerArray], Left, Acc) when is_binary(RawPeer) ->
+    case parse_peer_address(RawPeer) of
+        {ok, ParsedPeer} ->
+            parse_peer_list(PeerArray, Left - 1, [ParsedPeer | Acc]);
+        {error, _} ->
+            parse_peer_list(PeerArray, Left - 1, Acc)
+    end;
+parse_peer_list([_RawPeer | PeerArray], Left, Acc) ->
+    parse_peer_list(PeerArray, Left - 1, Acc).
+
+%% @doc Parse peer addresses from an external source.
+%% NOTE: It might be tempting to use parser function from arweave_lib_util,
+%% but we need an additional validation in the API.
+parse_peer_address(Peer) when is_binary(Peer), byte_size(Peer) =< ?MAX_PEER_ADDRESS_LEN ->
+    parse_peer_address(binary_to_list(Peer));
+parse_peer_address(Peer)
+    when is_list(Peer), length(Peer) =< ?MAX_PEER_ADDRESS_LEN ->
+    case arweave_lib_util:parse_port_split(Peer) of
+        [Host, PortStr] ->
+            case inet:parse_ipv4strict_address(Host) of
+                {ok, {A, B, C, D}} ->
+                    maybe
+                        {ok, Port} ?= parse_port(PortStr),
+                        {ok, {A, B, C, D, Port}}
+                    end;
+                {error, _} ->
+                    {error, not_an_ip_literal}
+            end;
+        _ ->
+            {error, invalid_peer_address}
+    end;
+parse_peer_address(_Peer) ->
+    {error, invalid_peer_address}.
+
+parse_port(Port) when is_list(Port) ->
+    try list_to_integer(Port) of
+        Int when Int > 0,
+                 Int =< 65535 ->
+            {ok, Int};
+        _Int ->
+            {error, port_out_of_range}
+    catch _E:_R ->
+            {error, invalid_port}
+    end.
 
 %% @doc Process the response of an /block call.
 handle_block_response(_Peer, _Encoding, {ok, {{<<"400">>, _}, _, _, _, _}}) ->
@@ -1381,7 +1505,7 @@ handle_block_response(Peer, Encoding, {ok, {{<<"200">>, _}, _, Body, Start, End}
         {'EXIT', Reason} ->
             ?LOG_INFO(
                "event: failed_to_parse_block_response, peer: ~s, reason: ~p",
-               [arweave_util:format_peer(Peer), Reason]),
+               [arweave_lib_util:format_peer(Peer), Reason]),
             ar_peers:issue_warning(Peer, block, Reason),
             not_found;
         {ok, B} ->
@@ -1391,7 +1515,7 @@ handle_block_response(Peer, Encoding, {ok, {{<<"200">>, _}, _, Body, Start, End}
         Error ->
             ?LOG_INFO(
                "event: failed_to_parse_block_response, peer: ~s, error: ~p",
-               [arweave_util:format_peer(Peer), Error]),
+               [arweave_lib_util:format_peer(Peer), Error]),
             ar_peers:issue_warning(Peer, block, Error),
             not_found
     end;
@@ -1457,7 +1581,7 @@ handle_cm_partition_table_response({ok, {{<<"200">>, _}, _, Body, _, _}}) ->
                                 DecodedPartition = {
                                     Bucket,
                                     BucketSize,
-                                    arweave_util:decode(EncodedAddr),
+                                    arweave_lib_util:decode(EncodedAddr),
                                     0
                                 },
                                 {ok, [DecodedPartition | Acc]};
@@ -1470,7 +1594,7 @@ handle_cm_partition_table_response({ok, {{<<"200">>, _}, _, Body, _, _}}) ->
                                 DecodedPartition = {
                                     Bucket,
                                     BucketSize,
-                                    arweave_util:decode(EncodedAddr),
+                                    arweave_lib_util:decode(EncodedAddr),
                                     PackingDifficulty
                                 },
                                 {ok, [DecodedPartition | Acc]};
@@ -1543,6 +1667,19 @@ log_failed_request(Reason, Log) ->
 
 %% @doc A known base hash followed by a partial tail should yield a clean
 %% {error, _} from the 200-response handler.
+%% A peer must not serve the intermediate unpacked_padded storage format.
+chunk_response_rejects_unpacked_padded_test() ->
+    Peer = {127, 0, 0, 1, 1984},
+    Reply = fun(Packing) ->
+        Proof = #{ chunk => << 1 >>, tx_path => <<>>, data_path => <<>>,
+                packing => Packing },
+        Body = ar_serialize:poa_map_to_binary(Proof),
+        handle_chunk_response({ok, {{<<"200">>, <<>>}, [], Body, 0, 1}}, any,
+                Peer)
+    end,
+    ?assertMatch({ok, #{ packing := unpacked }, _, _}, Reply(unpacked)),
+    ?assertEqual({error, wrong_packing}, Reply(unpacked_padded)).
+
 recent_hash_list_diff_parse_error_test() ->
     BaseHash = crypto:strong_rand_bytes(48),
     HL = [BaseHash],
@@ -1550,3 +1687,30 @@ recent_hash_list_diff_parse_error_test() ->
     Response = {ok, {{<<"200">>, <<"OK">>}, [], Body, undefined, undefined}},
     ?assertMatch({error, _},
         handle_get_recent_hash_list_diff_response(Response, HL, undefined_peer)).
+
+%% @doc An incomplete binary transaction response is reported as an error.
+bare_tx_id_tx_response_test() ->
+    Body = << 32:24, (crypto:strong_rand_bytes(32))/binary >>,
+    Response = {ok, {{<<"200">>, <<"OK">>}, [], Body, 0, 1}},
+    ?assertEqual({error, transaction_identifier_only},
+                 handle_tx_response({127, 0, 0, 1, 1984}, binary, Response)).
+
+%% @doc A JSON transaction response with an unknown format is reported as an
+%% error.
+unsupported_tx_format_tx_response_test() ->
+    TX = (ar_tx:new(<<"test">>))#tx{ format = 2,
+                                     id = crypto:strong_rand_bytes(32) },
+    {Props} = ar_serialize:tx_to_json_struct(TX),
+    Body = ar_serialize:jsonify({lists:keyreplace(format, 1, Props,
+                                                  {format, 3})}),
+    Response = {ok, {{<<"200">>, <<"OK">>}, [], Body, 0, 1}},
+    ?assertEqual({error, unsupported_tx_format},
+                 handle_tx_response({127, 0, 0, 1, 1984}, json, Response)).
+
+%% @doc Only a JSON object is accepted as a /info response body.
+decode_info_test() ->
+    ?assertEqual(#{ <<"height">> => 1 }, decode_info(<<"{\"height\":1}">>)),
+    ?assertEqual(info_unavailable, decode_info(<<"[]">>)),
+    ?assertEqual(info_unavailable, decode_info(<<"1">>)),
+    ?assertEqual(info_unavailable, decode_info(<<"\"x\"">>)),
+    ?assertEqual(info_unavailable, decode_info(<<"not json">>)).

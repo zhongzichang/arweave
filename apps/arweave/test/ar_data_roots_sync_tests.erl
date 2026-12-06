@@ -26,6 +26,12 @@ data_roots_sync_from_peer_test_() ->
     ar_test_node:test_with_all_nodes_mocked(data_roots_sync_mocks(),
         fun test_data_roots_sync_from_peer/0).
 
+%% Data roots stored with sizes and offsets that do not match the transaction
+%% paths are removed by the verification process and synced again from a peer.
+data_roots_verification_resyncs_mismatching_entries_test_() ->
+    ar_test_node:test_with_all_nodes_mocked(data_roots_sync_mocks(),
+        fun test_data_roots_verification_resyncs_mismatching_entries/0).
+
 %% Data roots pushed with HTTP: GET /data_roots from miner, POST /data_roots to peer; assert metadata via GET.
 data_roots_http_post_test_() ->
     ar_test_node:test_with_all_nodes_mocked(data_roots_sync_mocks(),
@@ -50,7 +56,8 @@ test_data_roots_sync_from_peer() ->
     %% The node fetches this many latest blocks after joining the network.
     %% Mine enough newer blocks so the earliest data blocks are older than
     %% that window and have to use data root syncing to fetch data roots.
-    LatestJoinedBlockCount = 2 * ar_block:get_max_tx_anchor_depth(),
+    LatestJoinedBlockCount =
+        2 * arweave_lib_constants:get_max_tx_anchor_depth(),
     ?assertEqual(10, LatestJoinedBlockCount),
     Blocks = BlocksBeforeJoin ++ lists:map(
             fun(_) ->
@@ -66,7 +73,7 @@ test_data_roots_sync_from_peer() ->
     %% Cover only the first partition and half of the second one to ensure partial coverage.
     MainConfig = #{
         [mining, enabled] => false,
-        [gossip, header_sync_jobs] => 0
+        [gossip, header, workers] => 0
     },
     MainStorageModules = [
         %% The first MB of the weave.
@@ -74,7 +81,7 @@ test_data_roots_sync_from_peer() ->
         %% The second 3 MB of the weave (skipping 1-2 MB).
         {3 * ?MiB, 6 * ?MiB, {replica_2_9, MainRewardAddr}}
     ],
-    ConfiguredRanges = ar_intervals:from_list([{?MiB, 0}, {6 * ?MiB, 3 * ?MiB}]),
+    ConfiguredRanges = arweave_lib_intervals:from_list([{?MiB, 0}, {6 * ?MiB, 3 * ?MiB}]),
 
     ar_test_node:join_on(#{ node => main, join_on => peer1,
         config => MainConfig,
@@ -84,7 +91,7 @@ test_data_roots_sync_from_peer() ->
 
     LastBlock = lists:last(Blocks),
     ConsensusWindowStartHeight =
-        max(0, LastBlock#block.height - ar_block:get_consensus_window_size() + 1),
+        max(0, LastBlock#block.height - arweave_lib_constants:get_consensus_window_size() + 1),
     %% The first block in the joined consensus window is the validation root for the
     %% blocks replayed during join; it is not guaranteed to be applied as a new tip.
     JoinedTipStartHeight = ConsensusWindowStartHeight + 1,
@@ -98,8 +105,8 @@ test_data_roots_sync_from_peer() ->
                         ok;
                     false ->
                         BlockEnd = B#block.weave_size,
-                        BlockRange = ar_intervals:from_list([{BlockEnd, BlockStart}]),
-                        Intersection = ar_intervals:intersection(BlockRange, ConfiguredRanges),
+                        BlockRange = arweave_lib_intervals:from_list([{BlockEnd, BlockStart}]),
+                        Intersection = arweave_lib_intervals:intersection(BlockRange, ConfiguredRanges),
                         case B#block.height >= JoinedTipStartHeight of
                             true ->
                                 ?debugFmt("Asserting data roots synced during consensus "
@@ -108,7 +115,8 @@ test_data_roots_sync_from_peer() ->
                                     [B#block.height, ConfiguredRanges, Intersection]),
                                 ok = ar_test_await:http_data_roots_available(main, B);
                             false ->
-                                case ar_intervals:is_empty(Intersection) of
+                                case arweave_lib_intervals:is_empty(
+                                    Intersection) of
                                     false ->
                                         ?debugFmt("Asserting data roots synced for partitions "
                                             "we configured, range intersection: ~0p", [Intersection]),
@@ -125,6 +133,49 @@ test_data_roots_sync_from_peer() ->
             end,
         Blocks
     ).
+
+test_data_roots_verification_resyncs_mismatching_entries() ->
+    Wallet = {_, Pub} = ar_wallet:new(),
+    [B0] = ar_weave:init([{ar_wallet:to_address(Pub),
+                           ?AR(2_000_000_000_000_000), <<>>}]),
+    start_main_and_peer_then_disconnect(peer1, B0),
+    {B, _} = mine_block_with_fixed_data_tx(peer1, Wallet, 4096),
+    %% Mine enough blocks for B to fall below the disk pool threshold, so that
+    %% data roots syncing covers it.
+    mine_empty_blocks_on_peer_after(peer1, B, 11),
+    join_main_on_peer1(B#block.height + 11, true),
+    ok = ar_test_await:data_roots_available(main, B),
+    {ok, PeerDataRoots} = ar_test_await:http_data_roots(peer1, B),
+    BlockStart = block_start(B),
+    ?assert(BlockStart < ar_test_node:remote_call(main, ar_disk_pool,
+                                                  get_threshold, [])),
+    %% Replace the stored data roots of B on main with a first entry that
+    %% starts one byte later and is one byte shorter.
+    {ok, {TXRoot, BlockSize, [{DataRoot, TXSize, TXStart, TXPath} | Entries]}} =
+        ar_test_node:remote_call(main, ar_data_roots, get_block, [BlockStart]),
+    Forged = [{DataRoot, TXSize - 1, TXStart + 1, TXPath} | Entries],
+    {ok, _} = ar_test_node:remote_call(main, ar_data_roots, remove_range,
+            [BlockStart, BlockStart + BlockSize, ?DEFAULT_MODULE]),
+    {ok, _} = ar_test_node:remote_call(main, ar_data_roots, store_block,
+            [BlockStart, BlockSize, TXRoot, Forged, ?DEFAULT_MODULE]),
+    %% The verification may have passed B before the entries were replaced,
+    %% so make it check B again.
+    ok = ar_test_node:remote_call(main, ar_data_root_verification,
+                                  reset_cursor, []),
+    %% The verification runs while data roots syncing is enabled. It keeps a
+    %% copy of the removed entries, and syncing fetches them again.
+    ok = ar_test_await:until(mismatching_data_roots_removed,
+        fun() ->
+            ar_test_node:remote_call(main, ar_data_roots, get_removed_block,
+                                     [BlockStart, ?DEFAULT_MODULE])
+                == {ok, {TXRoot, BlockSize, Forged}}
+        end, 60_000),
+    ok = ar_test_await:until(mismatching_data_roots_resynced,
+        fun() ->
+            ar_test_node:remote_call(main, ar_data_roots, verify_stored_block,
+                                     [BlockStart, ?DEFAULT_MODULE]) == ok
+        end, 60_000),
+    ?assertEqual({ok, PeerDataRoots}, ar_test_await:http_data_roots(main, B)).
 
 test_data_roots_http_post() ->
     Wallet = {_, Pub} = ar_wallet:new(),
@@ -237,8 +288,8 @@ test_chunk_in_unconfigured_partition_requires_manual_data_roots() ->
 
     MainConfig = #{
         [mining, enabled] => false,
-        [sync, jobs] => 0,
-        [gossip, header_sync_jobs] => 0,
+        [sync, max_download_rate] => 0,
+        [gossip, header, workers] => 0,
         [gossip, data_roots, syncing_enabled] => true
     },
     MainStorageModules = [
@@ -457,8 +508,8 @@ join_main_on_peer1(ExpectedHeight, EnableBackgroundSync) ->
 join_main_on_peer1(ExpectedHeight, EnableBackgroundSync, MaxDuplicateDataRoots) ->
     BaseOverrides = #{
         [mining, enabled] => false,
-        [sync, jobs] => 0,
-        [gossip, header_sync_jobs] =>
+        [sync, max_download_rate] => 0,
+        [gossip, header, workers] =>
             case EnableBackgroundSync of
                 true -> 2;
                 false -> 0
@@ -621,13 +672,13 @@ random_tx(BaseOpts, SplitType) ->
 
 data_roots_sync_mocks() ->
     [
-        {ar_block, get_consensus_window_size, fun() -> 5 end},
-        {ar_block, get_max_tx_anchor_depth, fun() -> 5 end},
-        {ar_storage_module, get_overlap, fun(_Packing) -> 0 end}
+        {arweave_lib_constants, get_consensus_window_size, fun() -> 5 end},
+        {arweave_lib_constants, get_max_tx_anchor_depth, fun() -> 5 end},
+        {arweave_storage, get_overlap, fun(_Packing) -> 0 end}
     ].
 
 unpacked_storage_module_configs() ->
-    Size = 10 * ar_block:partition_size(),
+    Size = 10 * arweave_lib_constants:partition_size(),
     [{N * Size, (N + 1) * Size, unpacked} || N <- lists:seq(0, 8)].
 
 assert_no_data_roots(Peer, B) ->

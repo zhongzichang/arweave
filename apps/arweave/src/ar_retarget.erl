@@ -9,7 +9,6 @@
         switch_to_linear_diff/1, switch_to_linear_diff_pre_fork_2_5/1, switch_to_log_diff/1]).
 
 -include_lib("arweave/include/ar.hrl").
--include_lib("arweave/include/ar_consensus.hrl").
 
 -include_lib("eunit/include/eunit.hrl").
 
@@ -30,26 +29,6 @@
             (Height =/= 0)
         )
     ).
-
-%% @doc The unconditional difficulty reduction coefficient applied at the
-%% first 2.5 block.
--define(DIFF_DROP_2_5, 2).
-
-%% @doc The unconditional difficulty reduction coefficient applied at the
-%% first 2.6 block.
--define(INITIAL_DIFF_DROP_2_6, 100).
-
-%% @doc The additional difficulty reduction coefficient applied every 10 minutes at the
-%% first 2.6 block.
--define(DIFF_DROP_2_6, 2).
-
-%% @doc The unconditional difficulty reduction coefficient applied at the
-%% first 2.7.2 block.
--define(INITIAL_DIFF_DROP_2_7_2, 10).
-
-%% @doc The additional difficulty reduction coefficient applied every 10 minutes at the
-%% first 2.7.2 block.
--define(DIFF_DROP_2_7_2, 2).
 
 %%%===================================================================
 %%% Public interface.
@@ -72,19 +51,15 @@ maybe_retarget(Height, {CurPoA1Diff, CurDiff}, TS, LastRetargetTS, PrevTS) ->
             {CurPoA1Diff, CurDiff}
     end.
 
--ifdef(LOCALNET).
-calculate_difficulty(OldDiff, _TS, _Last, _Height, _PrevTS) ->
-    OldDiff.
--else.
 calculate_difficulty(OldDiff, TS, Last, Height, PrevTS) ->
-    Fork_1_7 = ar_fork:height_1_7(),
-    Fork_1_8 = ar_fork:height_1_8(),
-    Fork_1_9 = ar_fork:height_1_9(),
-    Fork_2_4 = ar_fork:height_2_4(),
-    Fork_2_5 = ar_fork:height_2_5(),
-    Fork_2_6 = ar_fork:height_2_6(),
-    Fork_2_7_2 = ar_fork:height_2_7_2(),
-    Fork_Testnet = ar_testnet:height_testnet_fork(),
+    Fork_1_7 = arweave_lib_constants:height_1_7(),
+    Fork_1_8 = arweave_lib_constants:height_1_8(),
+    Fork_1_9 = arweave_lib_constants:height_1_9(),
+    Fork_2_4 = arweave_lib_constants:height_2_4(),
+    Fork_2_5 = arweave_lib_constants:height_2_5(),
+    Fork_2_6 = arweave_lib_constants:height_2_6(),
+    Fork_2_7_2 = arweave_lib_constants:height_2_7_2(),
+    Fork_Testnet = ar_consensus:testnet_fork_height(),
     case Height of
         _ when Height == Fork_Testnet ->
             calculate_difficulty_with_drop(OldDiff, TS, Last, Height, PrevTS, 100, 2);
@@ -113,13 +88,8 @@ calculate_difficulty(OldDiff, TS, Last, Height, PrevTS) ->
         _ ->
             calculate_difficulty_before_1_8(OldDiff, TS, Last, Height)
     end.
--endif.
 
 %% @doc Assert the new block has an appropriate difficulty.
--ifdef(LOCALNET).
-validate_difficulty(_NewB, _OldB) ->
-    true.
--else.
 validate_difficulty(NewB, OldB) ->
     case ar_retarget:is_retarget_block(NewB) of
         true ->
@@ -131,7 +101,6 @@ validate_difficulty(NewB, OldB) ->
             (NewB#block.diff == OldB#block.diff) and
                 (NewB#block.last_retarget == OldB#block.last_retarget)
     end.
--endif.
 
 %% @doc The number a hash must be greater than, to give the same odds of success
 %% as the old-style Diff (number of leading zeros in the bitstring).
@@ -153,10 +122,10 @@ calculate_difficulty(OldDiff, TS, Last, Height) ->
     %% We only do retarget if the time it took to mine ?RETARGET_BLOCKS is bigger than
     %% or equal to RetargetToleranceUpperBound or smaller than or equal to
     %% RetargetToleranceLowerBound.
-    TargetTime = ?RETARGET_BLOCKS * ar_testnet:target_block_time(Height),
-    TargetTimeUpperBound = TargetTime + ar_testnet:target_block_time(Height),
-    TargetTimeLowerBound = TargetTime - ar_testnet:target_block_time(Height),
-    ActualTime = max(TS - Last, ar_block:get_max_timestamp_deviation()),
+    TargetTime = ?RETARGET_BLOCKS * ar_consensus:target_block_time(Height),
+    TargetTimeUpperBound = TargetTime + ar_consensus:target_block_time(Height),
+    TargetTimeLowerBound = TargetTime - ar_consensus:target_block_time(Height),
+    ActualTime = max(TS - Last, arweave_lib_constants:get_max_timestamp_deviation()),
 
     case ActualTime < TargetTimeUpperBound andalso ActualTime > TargetTimeLowerBound of
         true ->
@@ -173,8 +142,8 @@ calculate_difficulty_at_2_5(OldDiff, TS, Last, Height, PrevTS) ->
             ?DIFF_DROP_2_5).
 
 calculate_difficulty_with_drop(OldDiff, TS, Last, Height, PrevTS, InitialCoeff, Coeff) ->
-    TargetTime = ?RETARGET_BLOCKS * ar_testnet:target_block_time(Height),
-    ActualTime = max(TS - Last, ar_block:get_max_timestamp_deviation()),
+    TargetTime = ?RETARGET_BLOCKS * ar_consensus:target_block_time(Height),
+    ActualTime = max(TS - Last, arweave_lib_constants:get_max_timestamp_deviation()),
     Step = 10 * 60,
     %% Drop the difficulty InitialCoeff times right away, then drop extra Coeff times
     %% for every 10 minutes passed.
@@ -186,7 +155,7 @@ calculate_difficulty_with_drop(OldDiff, TS, Last, Height, PrevTS, InitialCoeff, 
     ar_difficulty:scale_diff(OldDiff, {TargetTime, ActualTime2}, Height).
 
 calculate_difficulty_after_2_4_before_2_5(OldDiff, TS, Last, Height) ->
-    TargetTime = ?RETARGET_BLOCKS * ar_testnet:target_block_time(Height),
+    TargetTime = ?RETARGET_BLOCKS * ar_consensus:target_block_time(Height),
     ActualTime = TS - Last,
     TimeDelta = ActualTime / TargetTime,
     case abs(1 - TimeDelta) < ?RETARGET_TOLERANCE of
@@ -196,7 +165,7 @@ calculate_difficulty_after_2_4_before_2_5(OldDiff, TS, Last, Height) ->
             MaxDiff = ?MAX_DIFF,
             MinDiff = ar_difficulty:min_difficulty(Height),
             DiffInverse = erlang:trunc((MaxDiff - OldDiff) * TimeDelta),
-            arweave_util:between(
+            arweave_lib_util:between(
                 MaxDiff - DiffInverse,
                 MinDiff,
                 MaxDiff
@@ -204,7 +173,7 @@ calculate_difficulty_after_2_4_before_2_5(OldDiff, TS, Last, Height) ->
     end.
 
 calculate_difficulty_at_2_4(OldDiff, TS, Last, Height) ->
-    TargetTime = ?RETARGET_BLOCKS * ar_testnet:target_block_time(Height),
+    TargetTime = ?RETARGET_BLOCKS * ar_consensus:target_block_time(Height),
     ActualTime = TS - Last,
     %% Make the difficulty drop 10 times faster than usual. The difficulty
     %% after SPoRA is estimated to be around 10-100 times lower. In the worst
@@ -215,14 +184,14 @@ calculate_difficulty_at_2_4(OldDiff, TS, Last, Height) ->
     MaxDiff = ?MAX_DIFF,
     MinDiff = ar_difficulty:min_difficulty(Height),
     DiffInverse = erlang:trunc((MaxDiff - OldDiff) * TimeDelta),
-    arweave_util:between(
+    arweave_lib_util:between(
         MaxDiff - DiffInverse,
         MinDiff,
         MaxDiff
     ).
 
 calculate_difficulty_at_and_after_1_9_before_2_4(OldDiff, TS, Last, Height) ->
-    TargetTime = ?RETARGET_BLOCKS * ar_testnet:target_block_time(Height),
+    TargetTime = ?RETARGET_BLOCKS * ar_consensus:target_block_time(Height),
     ActualTime = TS - Last,
     TimeDelta = ActualTime / TargetTime,
     case abs(1 - TimeDelta) < ?RETARGET_TOLERANCE of
@@ -231,13 +200,13 @@ calculate_difficulty_at_and_after_1_9_before_2_4(OldDiff, TS, Last, Height) ->
         false ->
             MaxDiff = ?MAX_DIFF,
             MinDiff = ar_difficulty:min_difficulty(Height),
-            EffectiveTimeDelta = arweave_util:between(
+            EffectiveTimeDelta = arweave_lib_util:between(
                 ActualTime / TargetTime,
                 1 / ?DIFF_ADJUSTMENT_UP_LIMIT,
                 ?DIFF_ADJUSTMENT_DOWN_LIMIT
             ),
             DiffInverse = erlang:trunc((MaxDiff - OldDiff) * EffectiveTimeDelta),
-            arweave_util:between(
+            arweave_lib_util:between(
                 MaxDiff - DiffInverse,
                 MinDiff,
                 MaxDiff
@@ -245,7 +214,7 @@ calculate_difficulty_at_and_after_1_9_before_2_4(OldDiff, TS, Last, Height) ->
     end.
 
 calculate_difficulty_after_1_8_before_1_9(OldDiff, TS, Last, Height) ->
-    TargetTime = ?RETARGET_BLOCKS * ar_testnet:target_block_time(Height),
+    TargetTime = ?RETARGET_BLOCKS * ar_consensus:target_block_time(Height),
     ActualTime = TS - Last,
     TimeDelta = ActualTime / TargetTime,
     case abs(1 - TimeDelta) < ?RETARGET_TOLERANCE of
@@ -254,7 +223,7 @@ calculate_difficulty_after_1_8_before_1_9(OldDiff, TS, Last, Height) ->
         false ->
             MaxDiff = ?MAX_DIFF,
             MinDiff = ar_difficulty:min_difficulty(Height),
-            arweave_util:between(
+            arweave_lib_util:between(
                 MaxDiff - (MaxDiff - OldDiff) * ActualTime div TargetTime,
                 max(MinDiff, OldDiff div 2),
                 min(MaxDiff, OldDiff * 4)
@@ -262,7 +231,7 @@ calculate_difficulty_after_1_8_before_1_9(OldDiff, TS, Last, Height) ->
     end.
 
 calculate_difficulty_before_1_8(OldDiff, TS, Last, Height) ->
-    TargetTime = ?RETARGET_BLOCKS * ar_testnet:target_block_time(Height),
+    TargetTime = ?RETARGET_BLOCKS * ar_consensus:target_block_time(Height),
     ActualTime = TS - Last,
     TimeError = abs(ActualTime - TargetTime),
     Diff = erlang:max(
@@ -301,7 +270,7 @@ simple_retarget_test_() ->
     end}.
 
 calculate_difficulty_linear_test_() ->
-    ar_test_node:test_with_all_nodes_mocked([{ar_fork, height_2_5, fun() -> 0 end}],
+    ar_test_node:test_with_all_nodes_mocked([{arweave_lib_constants, height_2_5, fun() -> 0 end}],
         fun test_calculate_difficulty_linear/0, 120).
 
 test_calculate_difficulty_linear() ->

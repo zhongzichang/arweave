@@ -11,7 +11,8 @@
          get_by_solution_hash/5, is_known_solution_hash/2,
          get_siblings/2, get_fork_blocks/2, update_timestamp/3,
          get_blocks_by_miner/2,
-         get_oldest_block_start/1, tx_id/1]).
+         get_oldest_block_start/1, tx_id/1,
+         rejects_resigned_relative_solution/1]).
 
 -include_lib("arweave/include/ar.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -19,6 +20,8 @@
 %% The expiration time in seconds for every "alternative" block (a block with non-unique
 %% solution).
 -define(ALTERNATIVE_BLOCK_EXPIRATION_TIME_SECONDS, 10).
+
+-define(RESIGNED_SOLUTION_RELATIVE_VALIDATION_START, 2056500).
 
 %% @doc Block validation status
 %% on_chain: block is validated and belongs to the tip fork
@@ -36,7 +39,8 @@
 %% {solution, SolutionHash} => set(BlockHash)
 %%   - all blocks with the same solution hash
 %% longest_chain => [{BlockHash, [TXIDs]}]
-%%  - the top ar_block:get_consensus_window_size() blocks of the longest chain
+%%  - the top arweave_lib_constants:get_consensus_window_size() blocks of the
+%%    longest chain
 %% tip -> BlockHash
 %%   - curent block chain tip
 %% links -> gb_set({Height, BlockHash})
@@ -104,8 +108,8 @@ add(Tab,
             insert(Tab, {{block, H}, {B, CurrentStatus, CurrentTimestamp, Children}});
         _ ->
             ?LOG_WARNING([{event, attempt_to_update_already_validated_cached_block},
-                          {h, arweave_util:encode(H)}, {height, Height},
-                          {previous_block, arweave_util:encode(PrevH)}]),
+                          {h, arweave_lib_util:encode(H)}, {height, Height},
+                          {previous_block, arweave_lib_util:encode(PrevH)}]),
             ok
     end.
 
@@ -134,7 +138,7 @@ remove_expired_alternative_blocks2(Tab, [H | Hs]) ->
             case timer:now_diff(erlang:timestamp(), ExpirationTimestamp) >= 0 of
                 true ->
                     ?LOG_INFO([{event, removing_expired_alternative_block_from_cache},
-                               {block, arweave_util:encode(H)},
+                               {block, arweave_lib_util:encode(H)},
                                {status, Status}]),
                     remove(Tab, H),
                     remove_expired_alternative_blocks2(Tab, Hs);
@@ -234,14 +238,23 @@ get_block_and_status(Tab, H) ->
 %% @doc Return the start offset of the oldest on-chain block still in the cache.
 get_oldest_block_start(Tab) ->
     [{_, Set}] = ets:lookup(Tab, links),
-    {{_Height, H}, _Set2} = gb_sets:take_smallest(Set),
-    case ets:lookup(Tab, {block, H}) of
-        [] ->
+    get_oldest_block_start(Tab, gb_sets:iterator(Set)).
+
+get_oldest_block_start(Tab, Iterator) ->
+    case gb_sets:next(Iterator) of
+        none ->
             %% The block cache should have been just updated - retry.
             get_oldest_block_start(Tab);
-        %% The lowest block must be on-chain by construction.
-        [{_, {B, on_chain, _Timestamp, _Children}}] ->
-            B#block.weave_size - B#block.block_size
+        {{_Height, H}, Iterator2} ->
+            case ets:lookup(Tab, {block, H}) of
+                [{_, {B, on_chain, _Timestamp, _Children}}] ->
+                    B#block.weave_size - B#block.block_size;
+                _ ->
+                    %% Read while prune/2 or remove/2 runs in another process:
+                    %% the block is gone or is an off-chain child of a block
+                    %% that was just pruned.
+                    get_oldest_block_start(Tab, Iterator2)
+            end
     end.
 
 %% @doc Get a {block, previous blocks, status} tuple for the earliest block from
@@ -267,8 +280,8 @@ get_earliest_not_validated_from_longest_chain(Tab) ->
     end.
 
 %% @doc Return the list of {BH, TXIDs} pairs corresponding to the top up to the
-%% ar_block:get_consensus_window_size() blocks of the longest chain and the number of blocks
-%% in this list that are not on chain yet.
+%% arweave_lib_constants:get_consensus_window_size() blocks of the longest chain
+%% and the number of blocks in this list that are not on chain yet.
 %%
 %% The cache is updated via update_longest_chain_cache/1 which calls
 %% get_longest_chain_block_txs_pairs/7
@@ -282,8 +295,11 @@ get_longest_chain_block_txs_pairs(Tab, H, N, PrevStatus, PrevH, Pairs, NotOnChai
     case ets:lookup(Tab, {block, H}) of
         [{_, {B, {not_validated, awaiting_nonce_limiter_validation}, _Timestamp,
               _Children}}] ->
-            get_longest_chain_block_txs_pairs(Tab, B#block.previous_block,
-                                              ar_block:get_consensus_window_size(), none, none, [], 0);
+            get_longest_chain_block_txs_pairs(
+                Tab, B#block.previous_block,
+                arweave_lib_constants:get_consensus_window_size(),
+                none, none, [], 0
+            );
         [{_, {B, Status, _Timestamp, _Children}}] ->
             case PrevStatus == on_chain andalso Status /= on_chain of
                 true ->
@@ -669,7 +685,7 @@ is_valid_fork(Tab, B, Status) ->
 
 is_valid_fork(_Tab, #block{ height = Height, indep_hash = H }, _Status, CheckpointHeight)
   when Height < CheckpointHeight ->
-    ?LOG_WARNING([{event, found_invalid_heavy_fork}, {hash, arweave_util:encode(H)},
+    ?LOG_WARNING([{event, found_invalid_heavy_fork}, {hash, arweave_lib_util:encode(H)},
                   {height, Height}, {checkpoint_height, CheckpointHeight}]),
     false;
 is_valid_fork(_Tab, _B, on_chain, _CheckpointHeight) ->
@@ -689,6 +705,9 @@ maybe_increase_max_cdiff(Tab, B, Status, {MaxCDiff, _H} = C) ->
         false ->
             C
     end.
+
+rejects_resigned_relative_solution(Height) ->
+    Height >= ?RESIGNED_SOLUTION_RELATIVE_VALIDATION_START.
 
 find_max_cdiff(Tab, TipHeight) ->
     CheckpointHeight = get_checkpoint_height(TipHeight),
@@ -745,8 +764,10 @@ prune2(Tab, Depth, TipHeight, Pruned) ->
 
 update_longest_chain_cache(Tab) ->
     [{_, {_CDiff, H}}] = ets:lookup(Tab, max_cdiff),
-    Result = get_longest_chain_block_txs_pairs(Tab, H, ar_block:get_consensus_window_size(),
-                                               none, none, [], 0),
+    Result = get_longest_chain_block_txs_pairs(
+        Tab, H, arweave_lib_constants:get_consensus_window_size(),
+        none, none, [], 0
+    ),
     case ets:update_element(Tab, longest_chain, {2, Result}) of
         true -> ok;
         false ->
@@ -1766,6 +1787,11 @@ block_cache_test() ->
 
     ets:delete(bcache_test).
 
+rejects_resigned_relative_solution_test() ->
+    Start = ?RESIGNED_SOLUTION_RELATIVE_VALIDATION_START,
+    ?assertNot(rejects_resigned_relative_solution(Start - 1)),
+    ?assert(rejects_resigned_relative_solution(Start)).
+
 assert_longest_chain(Chain, NotOnChainCount) ->
     ExpectedPairs =  [{B#block.indep_hash, []} || B <- Chain],
     ?assertEqual({ExpectedPairs, NotOnChainCount}, get_longest_chain_cache(bcache_test)).
@@ -1824,6 +1850,36 @@ prune_returns_pruned_on_chain_blocks_test() ->
                  lists:sort([block_id(B) || B <- Pruned])),
     %% B2 (height 2) and B3 (height 3) remain; a second prune changes nothing.
     ?assertEqual([], prune(bcache_test, 1)).
+
+%% @doc get_oldest_block_start/1 skips the off-chain and deleted blocks a
+%% concurrent reader sees at the bottom of links while prune/2 runs.
+get_oldest_block_start_during_prune_test() ->
+    ets:new(bcache_test, [set, named_table]),
+    %% B0 spans [0, 1000), B1 spans [1000, 3000).
+    B0 = (random_block(0))#block{ weave_size = 1000, block_size = 1000 },
+    B1 = (on_top(random_block(1), B0))#block{
+        indep_hash = <<255, (crypto:strong_rand_bytes(47))/binary>>,
+        weave_size = 3000, block_size = 2000 },
+    %% A sibling of B1 awaiting VDF validation. The leading zero byte sorts it
+    %% before B1 in links. Its start offset, 9000 - 1000 = 8000, is not
+    %% checked yet, so it must not be returned.
+    Fork1 = (on_top(random_block(1), B0))#block{
+        indep_hash = <<0, (crypto:strong_rand_bytes(47))/binary>>,
+        weave_size = 9000, block_size = 1000 },
+    new(bcache_test, B0),
+    add(bcache_test, B1),
+    add(bcache_test, Fork1),
+    mark_tip(bcache_test, block_id(B1)),
+    ?assertEqual(0, get_oldest_block_start(bcache_test)),
+    %% prune/2 drops B0 from links before it removes Fork1.
+    [{_, Links}] = ets:lookup(bcache_test, links),
+    ets:insert(bcache_test,
+               {links, gb_sets:del_element({0, block_id(B0)}, Links)}),
+    ?assertEqual(1000, get_oldest_block_start(bcache_test)),
+    %% remove/2 deletes Fork1 before it drops Fork1 from links.
+    ets:delete(bcache_test, {block, block_id(Fork1)}),
+    ?assertEqual(1000, get_oldest_block_start(bcache_test)),
+    ets:delete(bcache_test).
 
 %% @doc Test that get_blocks_by_miner returns the correct blocks for a given miner.
 get_blocks_by_miner_test() ->
