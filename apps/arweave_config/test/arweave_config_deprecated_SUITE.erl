@@ -12,6 +12,8 @@ all() ->
         replacements_are_current_options,
         config_file_renamed_options,
         config_file_current_option_wins,
+        proxy_options_legacy_names,
+        proxy_options_cli,
         cli_deprecated_options,
         env_deprecated_options,
         sync_jobs_zero_stops_chunk_fetching,
@@ -78,6 +80,41 @@ config_file_current_option_wins(_Config) ->
         })),
         ok = arweave_config:load(LeafMap),
         ?assertEqual(5, arweave_config:get([disk_pool, workers]))
+    end).
+
+%% @doc The proxy settings predate the 2.9.7 option taxonomy. A current
+%% configuration file using their old top-level names must still load,
+%% and the values must land on the current option keys.
+proxy_options_legacy_names(_Config) ->
+    with_warnings(fun(Warnings) ->
+        arweave_config:internal_with_test_config(fun() ->
+            {ok, LeafMap} = arweave_config_format_json:parse(jiffy:encode(#{
+                proxy_header => true,
+                proxy_peers => [<<"1.2.3.4">>, <<"5.6.7.8:1985">>]
+            })),
+            ok = arweave_config:load(LeafMap),
+            ?assertEqual(true,
+                arweave_config:get([network, server, http, proxy_header])),
+            ?assertEqual(lists:sort([{1, 2, 3, 4, 1984}, {5, 6, 7, 8, 1985}]),
+                lists:sort(arweave_config:get([peers, proxy])))
+        end),
+        ?assertEqual(
+            [{<<"proxy_header">>, renamed}, {<<"proxy_peers">>, renamed}],
+            lists:sort(Warnings()))
+    end).
+
+%% @doc The same pre-2.9.7 names are accepted as long-form CLI flags.
+proxy_options_cli(_Config) ->
+    arweave_config:internal_with_test_config(fun() ->
+        {ok, Map} = arweave_config_format_cli:parse([
+            "--proxy_header",
+            "--proxy_peers", "[\"1.2.3.4\",\"5.6.7.8:1985\"]"
+        ]),
+        ok = arweave_config:load(Map),
+        ?assertEqual(true,
+            arweave_config:get([network, server, http, proxy_header])),
+        ?assertEqual(lists:sort([{1, 2, 3, 4, 1984}, {5, 6, 7, 8, 1985}]),
+            lists:sort(arweave_config:get([peers, proxy])))
     end).
 
 cli_deprecated_options(_Config) ->

@@ -85,6 +85,9 @@ ignore_removed_legacy_option(Name) ->
 
 options() ->
     [
+        %% Pre-2.9.7 top-level names for the proxy settings.
+        {[proxy_header], {renamed, [network, server, http, proxy_header]}},
+        {[proxy_peers], {renamed, [peers, proxy]}},
         {[disk_pool, jobs], {renamed, [disk_pool, workers]}},
         {[gossip, header_sync_jobs], {renamed, [gossip, header, workers]}},
         {[gossip, header_cache_size],
