@@ -3,6 +3,7 @@
 %%% `specs/1' so behavior can be observed in isolation from the real
 %%% spec contributors.
 -module(arweave_config_options_registry_SUITE).
+-test_category([fast]).
 -compile([export_all, nowarn_export_all]).
 
 -include("arweave_config.hrl").
@@ -59,6 +60,8 @@ all() ->
         validation_rollback_restores_old_value,
         validation_rollback_deletes_when_no_previous_value,
         validation_sees_candidate_value,
+        with_test_config_restores_handle_set_side_effect,
+        with_test_config_restores_default_handle_set_side_effect,
         set_local_basic
     ].
 
@@ -216,7 +219,7 @@ duplicate_option_keys_silently_overwrite(_Config) ->
     [{_, Spec}] =
         ets:lookup(arweave_config_options_registry, [duplicate, key]),
     ?assertEqual(second, maps:get(default, Spec)),
-    ?assertEqual(pos_integer, maps:get(type, Spec)),
+    ?assertEqual(non_neg_integer, maps:get(type, Spec)),
     ?assertEqual({ok, second},
         arweave_config_options_registry:get([duplicate, key])),
     ok.
@@ -341,6 +344,39 @@ validation_sees_candidate_value(_Config) ->
         ok = arweave_config_options_registry:set_runtime(false)
     end,
     ok.
+
+with_test_config_restores_handle_set_side_effect(_Config) ->
+    Key = {?MODULE, handle_set_side_effect},
+    try
+        ?assertEqual(ok, arweave_config:set([side_effect], original)),
+        ?assertEqual(original, persistent_term:get(Key)),
+        arweave_config:internal_with_test_config(fun() ->
+            ?assertEqual(ok, arweave_config:set([side_effect], changed)),
+            ?assertEqual(changed, persistent_term:get(Key))
+        end),
+        ?assertEqual(original, arweave_config:get([side_effect])),
+        ?assertEqual(original, persistent_term:get(Key))
+    after
+        persistent_term:erase(Key)
+    end.
+
+with_test_config_restores_default_handle_set_side_effect(_Config) ->
+    Key = {?MODULE, handle_set_side_effect},
+    persistent_term:put(Key, original),
+    try
+        ?assertEqual({error, undefined},
+            arweave_config_store:get([side_effect])),
+        arweave_config:internal_with_test_config(fun() ->
+            ?assertEqual(ok, arweave_config:set([side_effect], changed)),
+            ?assertEqual(changed, persistent_term:get(Key))
+        end),
+        ?assertEqual(original, arweave_config:get([side_effect])),
+        ?assertEqual(original, persistent_term:get(Key)),
+        ?assertEqual({error, undefined},
+            arweave_config_store:get([side_effect]))
+    after
+        persistent_term:erase(Key)
+    end.
 
 set_local_basic(_Config) ->
     ?assertMatch({ok, hello},
@@ -527,7 +563,7 @@ specs(duplicate_option_keys_silently_overwrite) ->
         #{
             option_key => [duplicate, key],
             default => second,
-            type => pos_integer
+            type => non_neg_integer
         }
     ];
 specs(default_legacy_ok) ->
@@ -595,7 +631,21 @@ specs(validation_sees_candidate_value) ->
             handle_set => fun(_K, V, _S, _) -> {store, V} end
         }
     ];
+specs(with_test_config_restores_handle_set_side_effect) ->
+    [side_effect_spec()];
+specs(with_test_config_restores_default_handle_set_side_effect) ->
+    [side_effect_spec()];
 specs(set_local_basic) ->
     [
         #{ option_key => [local_key] }
     ].
+
+side_effect_spec() ->
+    #{
+        option_key => [side_effect],
+        default => original,
+        handle_set => fun(_K, V, _S, _) ->
+            persistent_term:put({?MODULE, handle_set_side_effect}, V),
+            {store, V}
+        end
+    }.

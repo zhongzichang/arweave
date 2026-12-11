@@ -18,24 +18,17 @@
 %%% @end
 %%%===================================================================
 -module(arweave_throttling_metrics_collector_SUITE).
--export([suite/0, description/0]).
--export([init_per_suite/1, end_per_suite/1]).
--export([init_per_testcase/2, end_per_testcase/2]).
--export([all/0]).
--export([
-    no_peers_reported/1,
-    one_peer_reported/1,
-    two_hundred_peers_reported/1
-]).
+-test_category([fast]).
+-compile([export_all, nowarn_export_all]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("eunit/include/eunit.hrl").
 
 -define(M, arweave_throttling_metrics_collector).
--define(GROUP, general).
+-define(GROUP, "general").
 -define(PATH, "some/path/that/lead/to/general").
 
--define(POLICIES, #{id => atom_to_list(?GROUP),
+-define(POLICIES, #{id => ?GROUP,
             concurrency => #{limit => 500},
             sliding_window => #{limit => 0,
                         window_seconds => 1},
@@ -58,15 +51,15 @@ init_per_testcase(_TestCase, Config) ->
     ct:pal(info, 1, "start arweave_throttling"),
     ok = arweave_throttling:start(),
 
-    Groups = [block_index,
-            chunk,
-            data_sync_record,
-            general,
-            get_previous_vdf_session,
-            get_vdf,
-            get_vdf_session,
-            recent_hash_list_diff,
-            wallet_list],
+    Groups = ["block_index",
+              "chunk",
+              "data_sync_record",
+              "general",
+              "get_previous_vdf_session",
+              "get_vdf",
+              "get_vdf_session",
+              "recent_hash_list_diff",
+              "wallet_list"],
 
     ok = lists:foreach(fun arweave_throttling_sup:start_throttling_group/1, Groups),
    
@@ -104,24 +97,24 @@ no_peers_reported(_Config) ->
     [{arweave_throttling_peers, gauge, _Help, MetricsListP},
     {arweave_throttling_queued_requests, gauge, _Help2, MetricsListQ}] =
         lists:sort(?M:metrics()),
-    ?assertEqual([{[{group_id,block_index}],0},
-                {[{group_id,chunk}],0},
-                {[{group_id,data_sync_record}],0},
-                {[{group_id,general}],0},
-                {[{group_id,get_previous_vdf_session}],0},
-                {[{group_id,get_vdf}],0},
-                {[{group_id,get_vdf_session}],0},
-                {[{group_id,recent_hash_list_diff}],0},
-                {[{group_id,wallet_list}],0}], lists:sort(MetricsListP)),
-    ?assertEqual([{[{group_id,block_index}],0},
-                {[{group_id,chunk}],0},
-                {[{group_id,data_sync_record}],0},
-                {[{group_id,general}],0},
-                {[{group_id,get_previous_vdf_session}],0},
-                {[{group_id,get_vdf}],0},
-                {[{group_id,get_vdf_session}],0},
-                {[{group_id,recent_hash_list_diff}],0},
-                {[{group_id,wallet_list}],0}], lists:sort(MetricsListQ)),
+    ?assertEqual([{[{group_id,"block_index"}],0},
+                {[{group_id,"chunk"}],0},
+                {[{group_id,"data_sync_record"}],0},
+                {[{group_id,"general"}],0},
+                {[{group_id,"get_previous_vdf_session"}],0},
+                {[{group_id,"get_vdf"}],0},
+                {[{group_id,"get_vdf_session"}],0},
+                {[{group_id,"recent_hash_list_diff"}],0},
+                {[{group_id,"wallet_list"}],0}], lists:sort(MetricsListP)),
+    ?assertEqual([{[{group_id,"block_index"}],0},
+                {[{group_id,"chunk"}],0},
+                {[{group_id,"data_sync_record"}],0},
+                {[{group_id,"general"}],0},
+                {[{group_id,"get_previous_vdf_session"}],0},
+                {[{group_id,"get_vdf"}],0},
+                {[{group_id,"get_vdf_session"}],0},
+                {[{group_id,"recent_hash_list_diff"}],0},
+                {[{group_id,"wallet_list"}],0}], lists:sort(MetricsListQ)),
     ok.
 
 %% @doc After a single `throttle/2' call against a single peer the
@@ -152,24 +145,24 @@ one_peer_reported(_Config) ->
     [{arweave_throttling_peers, gauge, _Help, MetricsListP},
     {arweave_throttling_queued_requests, gauge, _Help2, MetricsListQ}] =
         lists:sort(?M:metrics()),
-    ?assertEqual([{[{group_id,block_index}],0},
-                {[{group_id,chunk}],0},
-                {[{group_id,data_sync_record}],0},
-                {[{group_id,general}],1},
-                {[{group_id,get_previous_vdf_session}],0},
-                {[{group_id,get_vdf}],0},
-                {[{group_id,get_vdf_session}],0},
-                {[{group_id,recent_hash_list_diff}],0},
-                {[{group_id,wallet_list}],0}], lists:sort(MetricsListP)),
-    ?assertEqual([{[{group_id,block_index}],0},
-                {[{group_id,chunk}],0},
-                {[{group_id,data_sync_record}],0},
-                {[{group_id,general}],0},
-                {[{group_id,get_previous_vdf_session}],0},
-                {[{group_id,get_vdf}],0},
-                {[{group_id,get_vdf_session}],0},
-                {[{group_id,recent_hash_list_diff}],0},
-                {[{group_id,wallet_list}],0}], lists:sort(MetricsListQ)),
+?assertEqual([{[{group_id,"block_index"}],0},
+                {[{group_id,"chunk"}],0},
+                {[{group_id,"data_sync_record"}],0},
+                {[{group_id,"general"}],1},
+                {[{group_id,"get_previous_vdf_session"}],0},
+                {[{group_id,"get_vdf"}],0},
+                {[{group_id,"get_vdf_session"}],0},
+                {[{group_id,"recent_hash_list_diff"}],0},
+                {[{group_id,"wallet_list"}],0}], lists:sort(MetricsListP)),
+    ?assertEqual([{[{group_id,"block_index"}],0},
+                {[{group_id,"chunk"}],0},
+                {[{group_id,"data_sync_record"}],0},
+                {[{group_id,"general"}],0},
+                {[{group_id,"get_previous_vdf_session"}],0},
+                {[{group_id,"get_vdf"}],0},
+                {[{group_id,"get_vdf_session"}],0},
+                {[{group_id,"recent_hash_list_diff"}],0},
+                {[{group_id,"wallet_list"}],0}], lists:sort(MetricsListQ)),
     ok.
 
 
@@ -197,24 +190,24 @@ two_hundred_peers_reported(_Config) ->
     [{arweave_throttling_peers, gauge, _Help, MetricsListP},
     {arweave_throttling_queued_requests, gauge, _Help2, MetricsListQ}] =
         ?M:metrics(),
-    ?assertEqual([{[{group_id,block_index}],0},
-                {[{group_id,chunk}],0},
-                {[{group_id,data_sync_record}],0},
-                {[{group_id,general}],200},
-                {[{group_id,get_previous_vdf_session}],0},
-                {[{group_id,get_vdf}],0},
-                {[{group_id,get_vdf_session}],0},
-                {[{group_id,recent_hash_list_diff}],0},
-                {[{group_id,wallet_list}],0}], lists:sort(MetricsListP)),
-    ?assertEqual([{[{group_id,block_index}],0},
-                {[{group_id,chunk}],0},
-                {[{group_id,data_sync_record}],0},
-                {[{group_id,general}],0},
-                {[{group_id,get_previous_vdf_session}],0},
-                {[{group_id,get_vdf}],0},
-                {[{group_id,get_vdf_session}],0},
-                {[{group_id,recent_hash_list_diff}],0},
-                {[{group_id,wallet_list}],0}], lists:sort(MetricsListQ)),
+?assertEqual([{[{group_id,"block_index"}],0},
+                {[{group_id,"chunk"}],0},
+                {[{group_id,"data_sync_record"}],0},
+                {[{group_id,"general"}],200},
+                {[{group_id,"get_previous_vdf_session"}],0},
+                {[{group_id,"get_vdf"}],0},
+                {[{group_id,"get_vdf_session"}],0},
+                {[{group_id,"recent_hash_list_diff"}],0},
+                {[{group_id,"wallet_list"}],0}], lists:sort(MetricsListP)),
+    ?assertEqual([{[{group_id,"block_index"}],0},
+                {[{group_id,"chunk"}],0},
+                {[{group_id,"data_sync_record"}],0},
+                {[{group_id,"general"}],0},
+                {[{group_id,"get_previous_vdf_session"}],0},
+                {[{group_id,"get_vdf"}],0},
+                {[{group_id,"get_vdf_session"}],0},
+                {[{group_id,"recent_hash_list_diff"}],0},
+                {[{group_id,"wallet_list"}],0}], lists:sort(MetricsListQ)),
     ok.
 
 %% Helpers

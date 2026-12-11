@@ -1,13 +1,14 @@
 %%% @doc Named, semantic waits for asynchronous test conditions
-%%% (sync-record coverage, HTTP availability, partition state, etc.),
-%%% all behind one polling primitive. Prefer a named helper; add one
-%%% here rather than writing a fresh `arweave_util:do_until' loop in a test.
+%%% (sync-record coverage, HTTP availability, partition state, etc.).
+%%% State waits share one polling primitive; reply waits receive messages.
+%%% Prefer a named helper; add one
+%%% here rather than writing a fresh `ar_util:do_until' loop in a test.
 %%% Reserve raw `timer:sleep' for deliberately time-based behaviour,
 %%% never as a stand-in for a condition wait.
 %%%
 %%% Every public helper returns `ok' on success or
-%%% `{error, {timeout, Name}}' on deadline; helpers that yield a value
-%%% on success are typed individually below.
+%%% `{error, {timeout, Name}}' on deadline, unless documented otherwise.
+%%% Callback helpers return the callback's result and propagate its exceptions.
 %%%
 %%% Remote-observing helpers take the node first: `main' runs in this
 %%% BEAM, any other atom routes via `ar_test_node:remote_call/4'.
@@ -18,7 +19,8 @@
     %% `chunk_recorded' reads the gen_server; the `http_*_recorded' pair
     %% reads the HTTP API. The two views of the same record can diverge
     %% during boot or while caches warm, so pick deliberately.
-    chunk_recorded/3,               %% (Node, Offset, Opts) — see docstring
+    chunk_recorded/3,                 %% (Node, Offset, Opts) — see docstring
+    chunk_not_recorded/3,             %% (Node, Offset, Opts) — negative form
     http_chunks_recorded/3,         %% (Node, Start, End)
     http_chunks_not_recorded/3,     %% (Node, Start, End)
     entropy_prepared/4,             %% (Node, StoreID, Start, End)
@@ -34,11 +36,16 @@
     http_tx_data/2,                 %% (Node, TXID) -> {ok, Body}
     http_post_chunk_status/3,       %% (Node, Proof, Status)
 
+    %% --- Packing replies ---
+    with_packing_reply/3,           %% (Ref, Check, Timeout) -> Check(Result)
+
     %% --- Other state observables ---
     tx_offset_known/1,              %% (TXID) -> {ok, Offset} | {error, _}
     partition_empty/3,              %% (Node, PartitionNumber, Packing)
     partition_at_size/4,            %% (Node, PartitionNumber, Packing, Size)
+    partitions_at_size/4,           %% (Node, PartitionNumbers, Packing, Size)
     disk_pool_chunk_count/1,        %% (Pred)
+    sync_fetches_drained/1,         %% (SchedulerPID)
     application_stopped/2,          %% (App, Timeout)
     ar_kv_stopped/1,                %% (Timeout)
 
@@ -83,6 +90,7 @@
 ]).
 
 -include_lib("arweave/include/ar.hrl").
+-include_lib("arweave_storage/include/arweave_storage.hrl").
 -include_lib("arweave/include/ar_data_sync.hrl").
 
 %% Poll interval for every wait (10 Hz).
@@ -104,7 +112,7 @@
 %%%===================================================================
 %%%
 %%% `chunk_recorded' reads the live process via
-%%% `ar_sync_record:is_recorded'; `http_chunks_recorded' /
+%%% `arweave_storage:is_recorded'; `http_chunks_recorded' /
 %%% `http_chunks_not_recorded' read an outside client's view via
 %%% `GET /sync_record' (plus `GET /footprints/...' for replica_2_9).
 %%% The two can disagree during boot or while caches warm.
@@ -119,6 +127,16 @@
 chunk_recorded(Node, Offset, Opts) ->
     do_until_true(chunk_recorded,
         fun() -> is_chunk_recorded(Node, Offset, Opts) end).
+
+%% @doc Inverse of `chunk_recorded/3': after `?TIMEOUT_NEGATIVE_MS'
+%% returns `ok' if the chunk is still not recorded, else
+%% `{error, chunk_recorded}'.
+chunk_not_recorded(Node, Offset, Opts) ->
+    timer:sleep(?TIMEOUT_NEGATIVE_MS),
+    case is_chunk_recorded(Node, Offset, Opts) of
+        false -> ok;
+        true -> {error, chunk_recorded}
+    end.
 
 %% @doc Wait until `Node' reports the byte range `[Start, End)' as
 %% recorded via its sync-record HTTP endpoint (plus footprint
@@ -154,9 +172,13 @@ entropy_prepared(Node, StoreID, Start, End) ->
     RangeSize = End - Start,
     do_until_true(entropy_prepared,
         fun() ->
-            on(Node, ar_sync_record, get_intersection_size,
-                [End, Start, ar_entropy_storage:sync_record_id(),
-                    StoreID]) >= RangeSize
+            on(
+                Node,
+                arweave_storage,
+                get_intersection_size,
+                [End, Start, any_packing,
+                    {arweave_storage:entropy_sync_record_id(), byte}, StoreID]
+            ) >= RangeSize
         end).
 
 %% @doc Inverse of `entropy_prepared/4': after `?TIMEOUT_NEGATIVE_MS'
@@ -167,8 +189,13 @@ entropy_prepared(Node, StoreID, Start, End) ->
     ok | {error, has_entropy}.
 entropy_not_prepared(Node, StoreID, Start, End) ->
     timer:sleep(?TIMEOUT_NEGATIVE_MS),
-    case on(Node, ar_sync_record, get_intersection_size,
-            [End, Start, ar_entropy_storage:sync_record_id(), StoreID]) of
+    case on(
+        Node,
+        arweave_storage,
+        get_intersection_size,
+        [End, Start, any_packing,
+            {arweave_storage:entropy_sync_record_id(), byte}, StoreID]
+    ) of
         0 -> ok;
         _ -> {error, has_entropy}
     end.
@@ -179,11 +206,12 @@ all_entropy_prepared(Node) ->
     StorageModules = on(Node, arweave_config, storage_modules, []),
     lists:foreach(
         fun({_, _, {replica_2_9, _}} = Module) ->
-                StoreID = ar_storage_module:id(Module),
+                #store_info{id = StoreID} = arweave_storage:store_info(Module),
                 %% Derive the range from `Module' directly: a registry
                 %% lookup would miss, since these modules live on `Node'
                 %% not the test runner's local BEAM.
-                {Start, End} = ar_storage_module:module_range(Module),
+                #store_info{effective_range = {Start, End}} =
+                    arweave_storage:store_info(Module),
                 ok = entropy_prepared(Node, StoreID, Start, End);
            (_) ->
                 ok
@@ -205,8 +233,9 @@ global_sync_record_matches(Options, Expected) ->
 global_sync_record_excludes(Options, Range) ->
     do_until_true(global_sync_record_excludes,
         fun() ->
-            ar_intervals:is_empty(
-                ar_intervals:intersection(global_sync_record(Options), Range))
+            arweave_lib_intervals:is_empty(
+                arweave_lib_intervals:intersection(
+                    global_sync_record(Options), Range))
         end).
 
 %%%===================================================================
@@ -282,7 +311,7 @@ http_tx_data(Node, TXID) ->
 %% `GET /tx/<TXID>/data' from `Node'.
 request_tx_data(Node, TXID) ->
     ar_http:req(#{ method => get, peer => ar_test_node:peer_ip(Node),
-        path => "/tx/" ++ binary_to_list(arweave_util:encode(TXID)) ++ "/data" }).
+        path => "/tx/" ++ binary_to_list(arweave_lib_util:encode(TXID)) ++ "/data" }).
 
 %% @doc Wait until `POST /chunk' of `Proof' to `Node' responds with the
 %% HTTP status `Status' (e.g. `<<"303">>').
@@ -352,6 +381,26 @@ partition_at_size(Node, PartitionNumber, Packing, Size) ->
     Size = on(Node, ar_mining_stats, get_partition_data_size,
         [PartitionNumber, Packing]).
 
+%% @doc Wait until the data sizes of `Node''s partitions `PartitionNumbers' add
+%% up to `Size', as partition_at_size/4 waits for one partition. A storage
+%% module spanning several partitions reports its data split between them.
+partitions_at_size(Node, PartitionNumbers, Packing, Size) ->
+    Read = fun() ->
+        lists:sum([on(Node, ar_mining_stats, get_partition_data_size,
+            [PartitionNumber, Packing]) || PartitionNumber <- PartitionNumbers])
+    end,
+    _ = do_until(partitions_at_size,
+        fun() ->
+            case Read() of
+                Size ->
+                    timer:sleep(250),
+                    Size =:= Read();
+                _ ->
+                    false
+            end
+        end),
+    Size = Read().
+
 %% @doc Wait until `Pred' holds for the current disk-pool chunk count
 %% (`length(ar_disk_pool:debug_get_chunks())').
 -spec disk_pool_chunk_count(Pred :: fun((non_neg_integer()) -> boolean())) ->
@@ -367,6 +416,26 @@ application_stopped(App, Timeout) ->
     do_until_true(application_stopped,
         fun() -> not is_pid(application_controller:get_master(App)) end,
         Timeout).
+
+%% @doc Wait until the scheduler has no active network fetch workers.
+sync_fetches_drained(SchedulerPID) ->
+    until(sync_fetches_drained, fun() ->
+        arweave_sync:internal_inflight_fetches(SchedulerPID) =:= 0
+    end).
+
+%% @doc Check a correlated packing reply and release its cache reference afterward.
+with_packing_reply(Ref, Check, Timeout) ->
+    receive
+        %% Success and error tuples differ in arity but put Ref second.
+        {chunk, Result, CacheRef} when element(2, Result) =:= Ref ->
+            try
+                Check(Result)
+            after
+                ar_chunk_cache:release(CacheRef)
+            end
+    after Timeout ->
+        {error, {timeout, packing_reply}}
+    end.
 
 %% @doc Wait until the supervised `ar_kv' process and ETS table are gone.
 -spec ar_kv_stopped(Timeout :: non_neg_integer()) -> ok | {error, {timeout, term()}}.
@@ -719,29 +788,29 @@ on(Node, M, F, A) ->
     ar_test_node:remote_call(Node, M, F, A).
 
 
-%% Predicate for `chunk_recorded/3'. Picks `ar_sync_record:is_recorded/2'
-%% or `/3' by whether `Opts' restricts the store, tags the lookup with
-%% the packing key when given, and treats any non-`false' reply as a hit.
+%% @doc Check a chunk with optional packing and store restrictions.
 is_chunk_recorded(Node, Offset, Opts) ->
-    Tag = case maps:get(packing, Opts, any) of
-        any -> ar_data_sync;
-        Packing -> {ar_data_sync, Packing}
+    Packing = case maps:get(packing, Opts, any) of
+        any -> any_packing;
+        Packing2 -> Packing2
     end,
-    Args = case maps:get(store_id, Opts, any) of
-        any -> [Offset, Tag];
-        StoreID -> [Offset, Tag, StoreID]
+    StoreID = case maps:get(store_id, Opts, any) of
+        any -> any_store;
+        StoreID2 -> StoreID2
     end,
-    on(Node, ar_sync_record, is_recorded, Args) =/= false.
+    Args = [Offset, Packing, {ar_data_sync, byte}, StoreID],
+    on(Node, arweave_storage, is_recorded, Args) =/= false.
 
-%% Decode `Options'' serialized global sync record into an `ar_intervals'
-%% set. Raises on a fetch or decode failure (a hard fault, not poll-again).
+%% Decode `Options'' serialized global sync record into an
+%% `arweave_lib_intervals' set. Raises on a fetch or decode failure (a hard
+%% fault, not poll-again).
 global_sync_record(Options) ->
-    {ok, Binary} = ar_global_sync_record:get_serialized_sync_record(Options),
-    {ok, Global} = ar_intervals:safe_from_etf(Binary),
+    {ok, Binary} = arweave_storage:get_serialized_sync_record(Options),
+    {ok, Global} = arweave_lib_intervals:safe_from_etf(Binary),
     Global.
 
 global_sync_record_to_list(Options) ->
-    ar_intervals:to_list(global_sync_record(Options)).
+    arweave_lib_intervals:to_list(global_sync_record(Options)).
 
 data_roots_block_start(B) ->
     B#block.weave_size - B#block.block_size.
@@ -767,7 +836,7 @@ has_range(Node, StartOffset, EndOffset) ->
         {ok, RegularIntervals} ->
             FootprintIntervals = collect_footprint_intervals(
                 NodeIP, StartOffset, EndOffset),
-            AllIntervals = ar_intervals:union(RegularIntervals, FootprintIntervals),
+            AllIntervals = arweave_lib_intervals:union(RegularIntervals, FootprintIntervals),
             interval_contains(AllIntervals, StartOffset, EndOffset);
         Error ->
             erlang:error({sync_record_fetch_failed,
@@ -775,11 +844,13 @@ has_range(Node, StartOffset, EndOffset) ->
     end.
 
 collect_footprint_intervals(NodeIP, StartOffset, EndOffset) ->
-    StartPartition = ar_replica_2_9:get_entropy_partition(StartOffset + 1),
-    LastPartition = ar_replica_2_9:get_entropy_partition(EndOffset + 1),
-    FootprintsPerPartition = ar_footprint_record:get_footprints_per_partition(),
+    StartPartition =
+        arweave_lib_replica_2_9:get_entropy_partition(StartOffset + 1),
+    LastPartition =
+        arweave_lib_replica_2_9:get_entropy_partition(EndOffset + 1),
+    FootprintsPerPartition = arweave_lib_constants:get_replica_2_9_footprints_per_partition(),
     collect_footprint_intervals(NodeIP, StartPartition, LastPartition,
-        0, FootprintsPerPartition - 1, ar_intervals:new()).
+        0, FootprintsPerPartition - 1, arweave_lib_intervals:new()).
 
 collect_footprint_intervals(_NodeIP, Partition, LastPartition,
         _Footprint, _MaxFootprint, Acc) when Partition > LastPartition ->
@@ -793,19 +864,19 @@ collect_footprint_intervals(NodeIP, Partition, LastPartition,
     FootprintByteIntervals =
         case ar_http_iface_client:get_footprints(NodeIP, Partition, Footprint) of
             {ok, FootprintIntervals} ->
-                ar_footprint_record:get_intervals_from_footprint_intervals(
+                arweave_lib_footprint:footprint_intervals_to_byte_intervals(
                     FootprintIntervals);
             not_found ->
                 ?LOG_INFO([{event, footprint_record_not_found},
                     {node_ip, NodeIP}, {partition, Partition},
                     {footprint, Footprint}]),
-                ar_intervals:new();
+                arweave_lib_intervals:new();
             Error ->
                 erlang:error({footprint_fetch_failed,
                     [{node_ip, NodeIP}, {partition, Partition},
                      {footprint, Footprint}, {error, Error}]})
         end,
-    NewAcc = ar_intervals:union(Acc, FootprintByteIntervals),
+    NewAcc = arweave_lib_intervals:union(Acc, FootprintByteIntervals),
     collect_footprint_intervals(NodeIP, Partition, LastPartition,
         Footprint + 1, MaxFootprint, NewAcc).
 

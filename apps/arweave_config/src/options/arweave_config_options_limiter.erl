@@ -18,15 +18,18 @@
     group_ids/0
 ]).
 
+-include_lib("arweave_config/include/arweave_config_deps.hrl").
+
 %% Per-group compile-time defaults. The `-ifdef(AR_TEST)` blocks raise
 %% the leaky-bucket caps for groups whose production limit is too
 %% tight for some test scenarios.
 -define(LIMITER_TIMESTAMP_CLEANUP_INTERVAL, 120000).
--define(LIMITER_TIMESTAMP_CLEANUP_EXPIRY, 120000).
 -define(LIMITER_IS_EXTERNAL_REDUCTION_ENABLED, false).
 
-%% general
+%% Upper bound, in milliseconds, for every timer interval: one day.
+-define(LIMITER_MAX_INTERVAL_MS, 86_400_000).
 
+%% general
 -ifdef(AR_TEST).
 -define(LIMITER_GENERAL_SLIDING_WINDOW_LIMIT, 0).
 -define(LIMITER_GENERAL_LEAKY_LIMIT, 45000).
@@ -67,6 +70,21 @@
 -endif.
 -define(LIMITER_DATA_SYNC_RECORD_LEAKY_TICK_INTERVAL, 30000).
 
+%% footprints
+%% The same per-peer budget as general, kept apart so that footprint
+%% discovery cannot use up the budget of block and transaction gossip.
+-ifdef(AR_TEST).
+-define(LIMITER_FOOTPRINTS_SLIDING_WINDOW_LIMIT, 0).
+-define(LIMITER_FOOTPRINTS_LEAKY_LIMIT, 45000).
+-else.
+-define(LIMITER_FOOTPRINTS_SLIDING_WINDOW_LIMIT, 3).
+-define(LIMITER_FOOTPRINTS_LEAKY_LIMIT, 450).
+-endif.
+-define(LIMITER_FOOTPRINTS_SLIDING_WINDOW_DURATION, 2000).
+-define(LIMITER_FOOTPRINTS_LEAKY_TICK_INTERVAL, 30000).
+-define(LIMITER_FOOTPRINTS_LEAKY_TICK_REDUCTION, 450).
+-define(LIMITER_FOOTPRINTS_CONCURRENCY_LIMIT, 150).
+
 %% recent_hash_list_diff
 -define(LIMITER_RECENT_HASH_LIST_DIFF_SLIDING_WINDOW_LIMIT, 0).
 -define(LIMITER_RECENT_HASH_LIST_DIFF_SLIDING_WINDOW_DURATION, 1000).
@@ -99,16 +117,27 @@
 -define(LIMITER_WALLET_LIST_LEAKY_TICK_REDUCTION, 1).
 -define(LIMITER_WALLET_LIST_CONCURRENCY_LIMIT, 2).
 
+%% ecdsa_settled
+%% A joining node pages through the whole set back to back. The bucket admits
+%% a burst of 120 chunks (about 3.9M entries) and drains 60 chunks every 30
+%% seconds.
+-define(LIMITER_ECDSA_SETTLED_SLIDING_WINDOW_LIMIT, 0).
+-define(LIMITER_ECDSA_SETTLED_SLIDING_WINDOW_DURATION, 1000).
+-define(LIMITER_ECDSA_SETTLED_LEAKY_LIMIT, 120).
+-define(LIMITER_ECDSA_SETTLED_LEAKY_TICK_INTERVAL, 30000).
+-define(LIMITER_ECDSA_SETTLED_LEAKY_TICK_REDUCTION, 60).
+-define(LIMITER_ECDSA_SETTLED_CONCURRENCY_LIMIT, 2).
+
 %% get_vdf
 -define(LIMITER_GET_VDF_SLIDING_WINDOW_LIMIT, 0).
 -define(LIMITER_GET_VDF_SLIDING_WINDOW_DURATION, 1000).
 -ifdef(AR_TEST).
 -define(LIMITER_GET_VDF_LEAKY_LIMIT, 4500).
 -else.
--define(LIMITER_GET_VDF_LEAKY_LIMIT, 90).
+-define(LIMITER_GET_VDF_LEAKY_LIMIT, 180).
 -endif.
 -define(LIMITER_GET_VDF_LEAKY_TICK_INTERVAL, 30000).
--define(LIMITER_GET_VDF_LEAKY_TICK_REDUCTION, 90).
+-define(LIMITER_GET_VDF_LEAKY_TICK_REDUCTION, 180).
 -define(LIMITER_GET_VDF_CONCURRENCY_LIMIT, 90).
 
 %% get_vdf_session
@@ -164,35 +193,61 @@ non_runtime_fields() ->
     [number_of_workers, no_limit, leaky_tick_ms, timestamp_cleanup_tick_ms].
 
 spec_for(GroupID, Field, Default) ->
-    Base = #{
+    Runtime = not lists:member(Field, non_runtime_fields()),
+    #{
         enabled => true,
         option_key => [limiter, GroupID, Field],
         type => type_for(Field),
         default => Default,
+        runtime => Runtime,
+        handle_set => fun(_K, V, _S, _A) ->
+            set_field(GroupID, Field, V, Runtime)
+        end,
         short_description => short_description_for(Field),
         long_description => group_coverage_for(GroupID)
-    },
-    case lists:member(Field, non_runtime_fields()) of
+    }.
+
+%% @doc Validate an operator-supplied value for `Field' and, for a
+%% runtime-writable field, push it to the group's workers before it
+%% is stored. The cross-field invariants are checked here only once
+%% the registry is in runtime mode; during load `validate/0' checks
+%% them after every source has been applied.
+set_field(GroupID, Field, V, Runtime) ->
+    maybe
+        ok ?= validate_field(GroupID, Field, V),
+        ok ?= validate_group_at_runtime(GroupID, Field, V),
+        ok = push_to_workers(GroupID, Field, V, Runtime),
+        {store, V}
+    end.
+
+push_to_workers(GroupID, Field, V, true) ->
+    ?DEP(limiter_group):set_config(GroupID, Field, V);
+push_to_workers(_GroupID, _Field, _V, false) ->
+    ok.
+
+validate_group_at_runtime(GroupID, Field, V) ->
+    case arweave_config:is_runtime() of
         true ->
-            Base#{ runtime => false };
+            validate_group(GroupID, (group_fields(GroupID))#{Field => V});
         false ->
-            Base#{
-                runtime => true,
-                handle_set => fun(_K, V, _S, _A) ->
-                    ok = arweave_limiter_group:set_config(GroupID, Field, V),
-                    {store, V}
-                end
-            }
+            ok
     end.
 
 type_for(no_limit) -> boolean;
 type_for(is_external_reduction_enabled) -> boolean;
-type_for(_) -> pos_integer.
+type_for(concurrency_limit) -> pos_integer;
+type_for(sliding_window_duration) -> pos_integer;
+type_for(leaky_tick_ms) -> pos_integer;
+type_for(tick_reduction) -> pos_integer;
+type_for(timestamp_cleanup_tick_ms) -> pos_integer;
+type_for(_) -> non_neg_integer.
 
 group_coverage_for(chunk) ->
     <<"Group covers: /chunk, /chunk2.">>;
 group_coverage_for(data_sync_record) ->
     <<"Group covers: /data_sync_record.">>;
+group_coverage_for(footprints) ->
+    <<"Group covers: /footprints, /footprint_buckets.">>;
 group_coverage_for(recent_hash_list_diff) ->
     <<"Group covers: /recent_hash_list_diff.">>;
 group_coverage_for(block_index) ->
@@ -201,6 +256,8 @@ group_coverage_for(block_index) ->
 group_coverage_for(wallet_list) ->
     <<"Group covers: /wallet_list, "
       "/block/{type}/{id}/wallet_list.">>;
+group_coverage_for(ecdsa_settled) ->
+    <<"Group covers: /ecdsa_settled and its sub-paths.">>;
 group_coverage_for(get_vdf) ->
     <<"Group covers: /vdf, /vdf2.">>;
 group_coverage_for(get_vdf_session) ->
@@ -245,9 +302,6 @@ short_description_for(concurrency_limit) ->
 short_description_for(timestamp_cleanup_tick_ms) ->
     <<"Interval in milliseconds between sweeps that drop idle "
       "peers from the sliding-window map.">>;
-short_description_for(timestamp_cleanup_expiry) ->
-    <<"Idle time in milliseconds after which a peer's "
-      "sliding-window state is discarded.">>;
 short_description_for(is_external_reduction_enabled) ->
     <<"Skip the extra leaky-bucket reduction performed after "
       "each accepted request.">>;
@@ -261,8 +315,104 @@ group_description() ->
     <<"HTTP API rate-limiter groups — sliding window + leaky bucket "
       "+ concurrency caps.">>.
 
+%% @doc Cross-cutting: every group's timer and limit fields must hold
+%% integers within range once the group actually limits. Bypass
+%% groups (`no_limit => true') keep their `infinity' sentinels: they
+%% never arm a timer, so nothing reads those values.
 validate() ->
-    ok.
+    validate_groups(lists:sort(group_ids())).
+
+validate_groups([]) ->
+    ok;
+validate_groups([GroupID | Rest]) ->
+    case validate_group(GroupID, group_fields(GroupID)) of
+        ok -> validate_groups(Rest);
+        {error, _} = Err -> Err
+    end.
+
+%% Fields whose values are checked by `validate_group/2'. `no_limit'
+%% is read alongside them to detect bypass groups.
+validated_fields() ->
+    [
+        sliding_window_limit,
+        sliding_window_duration,
+        leaky_rate_limit,
+        leaky_tick_ms,
+        tick_reduction,
+        concurrency_limit,
+        timestamp_cleanup_tick_ms
+    ].
+
+group_fields(GroupID) ->
+    Fields = [no_limit | validated_fields()],
+    maps:from_list([
+        {Field, arweave_config:get([limiter, GroupID, Field])}
+        || Field <- Fields
+    ]).
+
+validate_group(_GroupID, #{no_limit := true}) ->
+    ok;
+validate_group(GroupID, #{
+        sliding_window_limit := SlidingLimit,
+        leaky_rate_limit := LeakyLimit} = Fields) ->
+    maybe
+        ok ?= validate_combined_limits(GroupID, SlidingLimit, LeakyLimit),
+        ok ?= validate_fields(GroupID, validated_fields(), Fields)
+    end.
+
+%% We can't have 0 limit in total, so let's validate that.
+%% However, at startup we can have 'infinity'.
+validate_combined_limits(_GroupID, infinity, infinity) ->
+    ok;
+validate_combined_limits(_GroupID, SlidingLimit, LeakyLimit)
+    when (SlidingLimit + LeakyLimit) > 0 ->
+    ok;
+validate_combined_limits(GroupID, _, _) ->
+    %% Both SlidingLimit, and LeakyLimit is positive integers,
+    %% so if one were negative, it would have failed before.
+    {error, iolist_to_binary(
+        io_lib:format("Both (sliding window and leaky bucket)"
+                      "rate limits can't be zero. (~B)", [GroupID]))}.
+
+
+validate_fields(_GroupID, [], _Fields) ->
+    ok;
+validate_fields(GroupID, [Field | Rest], Fields) ->
+    case validate_field(GroupID, Field, maps:get(Field, Fields)) of
+        ok -> validate_fields(GroupID, Rest, Fields);
+        {error, _} = Err -> Err
+    end.
+
+%% @doc Range check for one field. `infinity' is never accepted from
+%% an operator: it is only meaningful as the code default of a bypass
+%% group, and those never reach here (their defaults are not `set').
+validate_field(GroupID, Field, infinity) ->
+    field_error(GroupID, Field, "must be an integer, not infinity");
+validate_field(GroupID, Field, V) ->
+    case field_bounds(Field) of
+        none ->
+            ok;
+        {Min, Max} when V >= Min, V =< Max ->
+            ok;
+        {Min, Max} ->
+            field_error(GroupID, Field,
+                io_lib:format("must be between ~B and ~B", [Min, Max]))
+    end.
+
+%% Inclusive bounds for the timer-driven fields. Every one of them is
+%% handed to `timer:send_interval/3' or compared against the
+%% monotonic clock, so 0 would spin and anything past a day is a
+%% misconfiguration. `concurrency_limit' and `tick_reduction' get their
+%% lower bound from the `pos_integer' type; the plain limits keep the
+%% `non_neg_integer' type's non-negative check.
+field_bounds(sliding_window_duration) -> {1, ?LIMITER_MAX_INTERVAL_MS};
+field_bounds(leaky_tick_ms) -> {1, ?LIMITER_MAX_INTERVAL_MS};
+field_bounds(timestamp_cleanup_tick_ms) -> {1, ?LIMITER_MAX_INTERVAL_MS};
+field_bounds(_Field) -> none.
+
+field_error(GroupID, Field, Message) ->
+    {error, iolist_to_binary(
+        io_lib:format("limiter.~s.~s ~s", [GroupID, Field, Message]))}.
 
 %% @doc Return the list of registered limiter group IDs. Per-field
 %% values for a given group are read via
@@ -324,6 +474,13 @@ production_groups() ->
             ?LIMITER_DATA_SYNC_RECORD_LEAKY_TICK_INTERVAL,
             ?LIMITER_DATA_SYNC_RECORD_LEAKY_TICK_REDUCTION,
             ?LIMITER_DATA_SYNC_RECORD_CONCURRENCY_LIMIT),
+        footprints => standard(
+            ?LIMITER_FOOTPRINTS_SLIDING_WINDOW_LIMIT,
+            ?LIMITER_FOOTPRINTS_SLIDING_WINDOW_DURATION,
+            ?LIMITER_FOOTPRINTS_LEAKY_LIMIT,
+            ?LIMITER_FOOTPRINTS_LEAKY_TICK_INTERVAL,
+            ?LIMITER_FOOTPRINTS_LEAKY_TICK_REDUCTION,
+            ?LIMITER_FOOTPRINTS_CONCURRENCY_LIMIT),
         recent_hash_list_diff => standard(
             ?LIMITER_RECENT_HASH_LIST_DIFF_SLIDING_WINDOW_LIMIT,
             ?LIMITER_RECENT_HASH_LIST_DIFF_SLIDING_WINDOW_DURATION,
@@ -345,6 +502,13 @@ production_groups() ->
             ?LIMITER_WALLET_LIST_LEAKY_TICK_INTERVAL,
             ?LIMITER_WALLET_LIST_LEAKY_TICK_REDUCTION,
             ?LIMITER_WALLET_LIST_CONCURRENCY_LIMIT),
+        ecdsa_settled => standard(
+            ?LIMITER_ECDSA_SETTLED_SLIDING_WINDOW_LIMIT,
+            ?LIMITER_ECDSA_SETTLED_SLIDING_WINDOW_DURATION,
+            ?LIMITER_ECDSA_SETTLED_LEAKY_LIMIT,
+            ?LIMITER_ECDSA_SETTLED_LEAKY_TICK_INTERVAL,
+            ?LIMITER_ECDSA_SETTLED_LEAKY_TICK_REDUCTION,
+            ?LIMITER_ECDSA_SETTLED_CONCURRENCY_LIMIT),
         get_vdf => standard(
             ?LIMITER_GET_VDF_SLIDING_WINDOW_LIMIT,
             ?LIMITER_GET_VDF_SLIDING_WINDOW_DURATION,
@@ -417,16 +581,13 @@ no_limit(NumberOfWorkers) ->
         leaky_tick_ms => infinity,
         tick_reduction => infinity,
         concurrency_limit => infinity,
-        timestamp_cleanup_tick_ms => infinity,
-        timestamp_cleanup_expiry => infinity
+        timestamp_cleanup_tick_ms => infinity
     }.
 
 common() ->
     #{
         timestamp_cleanup_tick_ms =>
             ?LIMITER_TIMESTAMP_CLEANUP_INTERVAL,
-        timestamp_cleanup_expiry =>
-            ?LIMITER_TIMESTAMP_CLEANUP_EXPIRY,
         is_external_reduction_enabled =>
             ?LIMITER_IS_EXTERNAL_REDUCTION_ENABLED,
         no_limit => false,

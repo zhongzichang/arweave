@@ -4,7 +4,6 @@
 -include_lib("arweave/include/ar.hrl").
 -include_lib("arweave/include/ar_peers.hrl").
 -include_lib("arweave_config/include/arweave_config.hrl").
--include_lib("eunit/include/eunit.hrl").
 -export([
          add_peer/2,
          connected_peer/1,
@@ -12,6 +11,8 @@
          discover_peers/0,
          filter_peers/2,
          get_connection_timestamp_peer/1,
+         get_inbound_peer_counts/0,
+         get_inbound_peers/0,
          get_peer_performances/1,
          get_peer_release/1,
          get_peers/1,
@@ -20,8 +21,9 @@
          is_connected_peer/1,
          is_public_peer/1,
          issue_warning/3,
+    pick_peers/2,
          rate_fetched_data/4,
-         rate_fetched_data/6,
+    rate_fetched_data/5,
          rate_gossiped_data/4,
          resolve_and_cache_peer/2,
          resolve_and_cache_peer/3,
@@ -30,6 +32,12 @@
          stats/1
         ]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
+
+-ifdef(AR_TEST).
+-export([expire_inbound_peers/0, get_or_init_performance/1, get_peer_rating/2,
+    load_peer/1, load_peers/1, maybe_rotate_peer_ports/1, observe_inbound_peer/3, remove_peer/2,
+    set_ranked_peers/2, store_peers/0, update_rating/2, update_rating/4]).
+-endif.
 
 %% The frequency in seconds of re-resolving DNS of peers configured by domain names.
 -define(STORE_RESOLVED_DOMAIN_S, 60).
@@ -48,11 +56,15 @@
 -define(GET_MORE_PEERS_FREQUENCY_MS, 240 * 1000).
 -endif.
 
+%% The amount of time probing of discovered peers needs to return.
+-define(PEER_PROBE_TIMEOUT, 5000).
+
 %% Peers to never add to the peer list.
 -define(PEER_PERMANENT_BLACKLIST, []).
 
-%% The maximum number of peers to return from get_peers/0.
--define(MAX_PEERS, 1000).
+-define(INBOUND_PEER_WINDOW_S, 3600).
+-define(MAX_INBOUND_PEERS, 10000).
+-define(MAX_INBOUND_RELEASE_LABELS, 32).
 
 %% Minimum average_success we'll tolerate before dropping a peer.
 -define(MINIMUM_SUCCESS, 0.8).
@@ -120,6 +132,7 @@
                               invalid_difficulty,
                               invalid_cumulative_difficulty,
                               invalid_hash_preimage,
+                              invalid_hash_preimage_relative,
                               invalid_nonce_limiter_seed_data,
                               invalid_partition_number,
                               invalid_nonce,
@@ -127,10 +140,13 @@
                               invalid_recall_byte,
                               invalid_recall_byte2,
                               invalid_poa,
+                              invalid_poa_relative,
                               invalid_poa2,
                               invalid_nonce_limiter,
                               invalid_nonce_limiter_cache_mismatch,
-                              invalid_packing_difficulty
+                              invalid_packing_difficulty,
+                              invalid_tx_body,
+                              invalid_tx_body_relative
                              ]).
 
 -define(BLOCK_REJECTION_IGNORE, [
@@ -196,6 +212,20 @@ get_peers(Ranking) ->
             Peers
     end.
 
+%% @doc Uniformly sample up to N peers from the given peer list.
+pick_peers(Peers, N) ->
+    pick_peers(Peers, length(Peers), N).
+
+pick_peers(Peers, PeerLen, N) when N >= PeerLen ->
+    Peers;
+pick_peers([], _PeerLen, _N) ->
+    [];
+pick_peers(_Peers, _PeerLen, N) when N =< 0 ->
+    [];
+pick_peers(Peers, _PeerLen, N) ->
+    %% Sample N candidates uniformly so callers keep exploring the whole peer list.
+    arweave_lib_util:pick_random(Peers, N).
+
 filter_peers(Peers, {timestamp, Seconds})
   when is_integer(Seconds) ->
     Timefilter = erlang:system_time(seconds) - Seconds,
@@ -219,7 +249,7 @@ get_peer_performances(Peers) ->
 resolve_peers([]) ->
     [];
 resolve_peers([RawPeer | Peers]) ->
-    case arweave_util:safe_parse_peer(RawPeer) of
+    case arweave_config:safe_parse_peer(RawPeer) of
         {ok, Peer} ->
             Peer ++ resolve_peers(Peers);
         {error, invalid} ->
@@ -295,15 +325,15 @@ get_peer_release(Peer) ->
     end.
 
 rate_fetched_data(Peer, DataType, LatencyMicroseconds, DataSize) ->
-    rate_fetched_data(Peer, DataType, ok, LatencyMicroseconds, DataSize, 1).
-rate_fetched_data(Peer, DataType, ok, LatencyMicroseconds, DataSize, Concurrency) ->
+    rate_fetched_data(Peer, DataType, ok, LatencyMicroseconds, DataSize).
+rate_fetched_data(Peer, DataType, ok, LatencyMicroseconds, DataSize) ->
     try
         gen_server:cast(?MODULE,
-                        {valid_data, Peer, DataType, LatencyMicroseconds / 1000, DataSize, Concurrency})
+            {valid_data, Peer, DataType, LatencyMicroseconds / 1000, DataSize})
     catch
         _:_ -> ok
     end;
-rate_fetched_data(Peer, DataType, _, _LatencyMicroseconds, _DataSize, _Concurrency) ->
+rate_fetched_data(Peer, DataType, _, _LatencyMicroseconds, _DataSize) ->
     try
         gen_server:cast(?MODULE, {invalid_data, Peer, DataType})
     catch
@@ -314,7 +344,7 @@ rate_gossiped_data(Peer, DataType, LatencyMicroseconds, DataSize) ->
     case check_peer(Peer) of
         ok ->
             gen_server:cast(?MODULE,
-                            {valid_data, Peer, DataType,  LatencyMicroseconds / 1000, DataSize, 1});
+                {valid_data, Peer, DataType, LatencyMicroseconds / 1000, DataSize});
         _ ->
             ok
     end.
@@ -322,8 +352,36 @@ rate_gossiped_data(Peer, DataType, LatencyMicroseconds, DataSize) ->
 issue_warning(Peer, _Type, _Reason) ->
     gen_server:cast(?MODULE, {warning, Peer}).
 
+%% @doc Register a peer observed in an inbound P2P request.
 add_peer(Peer, Release) ->
-    gen_server:cast(?MODULE, {add_peer, Peer, Release}).
+    At = erlang:monotonic_time(second),
+    gen_server:cast(?MODULE, {add_peer, Peer, Release, At}).
+
+%% @doc Return the last hour of inbound endpoints for local census queries.
+get_inbound_peers() ->
+    Now = erlang:monotonic_time(second),
+    #{observed_at => erlang:system_time(second),
+      window_seconds => ?INBOUND_PEER_WINDOW_S,
+      peers => [#{peer => Peer, release => Release,
+                  seconds_since_last_inbound => Now - At}
+          || {Peer, Release, At} <- recent_inbound_peers(Now)]}.
+
+%% @doc Count inbound endpoints by release within the last hour.
+get_inbound_peer_counts() ->
+    Rows = recent_inbound_peers(erlang:monotonic_time(second)),
+    Counts = lists:foldl(fun({_Peer, Release, _At}, Acc) ->
+        maps:update_with(Release, fun(N) -> N + 1 end, 1, Acc)
+    end, #{}, Rows),
+    UnknownCount = maps:get(unknown, Counts, 0),
+    ReleaseCounts = maps:to_list(maps:remove(unknown, Counts)),
+    SortKeys = [{-Count, Release} || {Release, Count} <- ReleaseCounts],
+    Sorted = lists:sort(SortKeys),
+    {Named, Rest} = lists:split(
+        min(?MAX_INBOUND_RELEASE_LABELS, length(Sorted)), Sorted),
+    NamedCounts = [{Release, -NegativeCount}
+        || {NegativeCount, Release} <- Named],
+    OtherCount = lists:sum([-NegativeCount || {NegativeCount, _} <- Rest]),
+    NamedCounts ++ [{unknown, UnknownCount}, {other, OtherCount}].
 
 %% @doc Print statistics about the current peers.
 stats(Ranking) ->
@@ -351,7 +409,7 @@ discover_peers() ->
         [] ->
             ok;
         Peers ->
-            Peer = arweave_util:pick_random(Peers),
+            Peer = arweave_lib_util:pick_random(Peers),
             discover_peers(get_peer_peers(Peer))
     end.
 
@@ -444,7 +502,7 @@ resolve_and_cache_peer_refresh(_CachedPeer, State) ->
 
                                                 % the cache entry expired, in this case, raw peer needs to be
                                                 % reparsed and checked. It will return a list of peers.
-    case arweave_util:safe_parse_peer(RawPeer, Opts) of
+    case arweave_config:safe_parse_peer(RawPeer, Opts) of
         {ok, NewPeers} when is_list(NewPeers) ->
             %% The cache entry has expired.
             cache_update_peers(NewPeers, State);
@@ -460,7 +518,7 @@ resolve_and_cache_peer_refresh(_CachedPeer, State) ->
 %%--------------------------------------------------------------------
 resolve_and_cache_peer_empty(State) ->
     RawPeer = maps:get(raw_peer, State),
-    case arweave_util:safe_parse_peer(RawPeer) of
+    case arweave_config:safe_parse_peer(RawPeer) of
         {ok, Peers} when is_list(Peers) ->
             cache_insert_peers(Peers, State);
         {error, Error} ->
@@ -478,7 +536,7 @@ cache_insert_peers(Peers, State) ->
     cache_insert_peers(Peers, [], State).
 
 cache_insert_peers([], Buffer, _State) ->
-    [Peer] = arweave_util:pick_random(Buffer, 1),
+    [Peer] = arweave_lib_util:pick_random(Buffer, 1),
     {ok, Peer};
 cache_insert_peers([Peer|Rest], Buffer, State) ->
     RawPeer = maps:get(raw_peer, State),
@@ -498,7 +556,7 @@ cache_update_peers(Peers, State) ->
     cache_update_peers(Peers, [], State).
 
 cache_update_peers([], Buffer, _State) ->
-    [Peer] = arweave_util:pick_random(Buffer, 1),
+    [Peer] = arweave_lib_util:pick_random(Buffer, 1),
     {ok, Peer};
 cache_update_peers([Peer|Rest], Buffer, State) ->
     RawPeer = maps:get(raw_peer, State),
@@ -540,17 +598,19 @@ handle_call(Request, _From, State) ->
     ?LOG_WARNING([{event, unhandled_call}, {module, ?MODULE}, {request, Request}]),
     {reply, ok, State}.
 
-handle_cast({add_peer, Peer, Release}, State) ->
+handle_cast({add_peer, Peer, Release, At}, State) ->
+    observe_inbound_peer(Peer, Release, At),
     maybe_add_peer(Peer, Release),
     {noreply, State};
 
 handle_cast(rank_peers, State) ->
+    expire_inbound_peers(),
     LifetimePeers = score_peers(lifetime),
     CurrentPeers = score_peers(current),
     arweave_metrics:gauge_set(arweave_peer_count, length(LifetimePeers)),
     set_ranked_peers(lifetime, rank_peers(LifetimePeers)),
     set_ranked_peers(current, rank_peers(CurrentPeers)),
-    arweave_util:cast_after(?RANK_PEERS_FREQUENCY_MS, ?MODULE, rank_peers),
+    ar_util:cast_after(?RANK_PEERS_FREQUENCY_MS, self(), rank_peers),
     {noreply, State};
 
 handle_cast(ping_peers, State) ->
@@ -558,9 +618,8 @@ handle_cast(ping_peers, State) ->
     ping_peers(lists:sublist(Peers, 100)),
     {noreply, State};
 
-handle_cast({valid_data, Peer, _DataType, LatencyMilliseconds, DataSize, Concurrency},
-            State) ->
-    update_rating(Peer, LatencyMilliseconds, DataSize, Concurrency, true),
+handle_cast({valid_data, Peer, _DataType, LatencyMilliseconds, DataSize}, State) ->
+    update_rating(Peer, LatencyMilliseconds, DataSize, true),
     {noreply, State};
 
 handle_cast({invalid_data, Peer, _DataType}, State) ->
@@ -600,7 +659,7 @@ handle_info({event, block, {rejected, Reason, _H, Peer}}, State) when Peer /= no
 
     case {IssueBan, IssueWarning, Ignore} of
         {true, false, false} ->
-            ar_blacklist_middleware:ban_peer(Peer, ?BAD_BLOCK_BAN_TIME),
+            ar_blacklist_middleware:ban_peer(Peer, ban_time(Reason)),
             remove_peer(banned, Peer);
         {false, true, false} ->
             issue_warning(Peer, block_rejected, Reason);
@@ -617,6 +676,10 @@ handle_info({event, block, _}, State) ->
     {noreply, State};
 
 handle_info({'EXIT', _, normal}, State) ->
+    {noreply, State};
+
+handle_info({pmap_work, _Ref, _Result}, State) ->
+    %% A saved peer answered after load_peers/1 stopped waiting for it.
     {noreply, State};
 
 handle_info(Message, State) ->
@@ -649,35 +712,36 @@ get_or_init_performance(Peer) ->
 set_performance(Peer, Performance) ->
     ets:insert(?MODULE, [{{peer, Peer}, Performance}]).
 
-get_total_rating(Rating) ->
-    ets:lookup_element(?MODULE, {rating_total, Rating}, 2, 0).
+%% @doc The peer's rating, DERIVED from the stored accumulators: an estimate of
+%% effective throughput in bytes per millisecond, discounted by success rate.
+%% `lifetime' considers all data ever received from this peer; `current'
+%% weights recently received data higher.
+get_peer_rating(lifetime, #performance{ total_transfers = TotalTransfers,
+        total_throughput = TotalThroughput, average_success = AverageSuccess })
+        when TotalTransfers > 0 ->
+    (TotalThroughput / TotalTransfers) * AverageSuccess;
+get_peer_rating(lifetime, _Performance) ->
+    0.0;
+get_peer_rating(current, #performance{ average_throughput = AverageThroughput,
+        average_success = AverageSuccess }) ->
+    AverageThroughput * AverageSuccess.
 
-set_total_rating(Rating, Total) ->
-    ets:insert(?MODULE, {{rating_total, Rating}, Total}).
+discover_peers(Peers) ->
+    %% We are trying to make discovery more efficient to avoid potential
+    %% blocking behaviour that could be used to DOS the system.
+    %% We can perform the probing (calling the `/info` endpoint) of remote nodes
+    %% in parallel.
+    %% An adversary might submit a half open IP and port 1000 times, in this case
+    %% pmap would be "demultiplexed" since the http client will use the same
+    %% connection process for the same peer.
+    %% Overall, we don't have to wait the sum of all response times, we will wait
+    %% for only the longest response time.
+    UniquePeers = lists:usort(Peers),
+    arweave_lib_util:pmap(
+        fun probe_and_maybe_add_peer/1, UniquePeers, ?PEER_PROBE_TIMEOUT),
+    ok.
 
-recalculate_total_rating(Rating) ->
-    TotalRating = ets:foldl(
-                    fun ({{peer, _Peer}, Performance}, Acc) ->
-                            Acc + get_peer_rating(Rating, Performance);
-                        (_, Acc) ->
-                            Acc
-                    end,
-                    0,
-                    ?MODULE
-                   ),
-    set_total_rating(Rating, TotalRating).
-
-get_peer_rating(Rating, Performance) ->
-    case Rating of
-        lifetime ->
-            Performance#performance.lifetime_rating;
-        current ->
-            Performance#performance.current_rating
-    end.
-
-discover_peers([]) ->
-    ok;
-discover_peers([Peer | Peers]) ->
+probe_and_maybe_add_peer(Peer) ->
     case is_registered(Peer) of
         true ->
             ok;
@@ -693,7 +757,7 @@ discover_peers([Peer | Peers]) ->
                                     case maps:get(atom_to_binary(release), Info, no_key) of
                                         Release when is_integer(Release) ->
                                             maybe_add_peer(Peer, Release);
-                                        no_key ->
+                                        _ ->
                                             maybe_add_peer(Peer, 0)
                                     end;
                                 _ ->
@@ -703,21 +767,20 @@ discover_peers([Peer | Peers]) ->
                 _ ->
                     ok
             end
-    end,
-    discover_peers(Peers).
+    end.
 
 format_stats(lifetime, Peer, Perf) ->
     KB = Perf#performance.total_bytes / 1024,
     io:format(
       "\t~s ~.2f kB/s (~.2f kB, ~.2f success, ~p transfers)~n",
-      [string:pad(arweave_util:format_peer(Peer), 21, trailing, $\s),
-       float(Perf#performance.lifetime_rating), KB,
+      [string:pad(arweave_lib_util:format_peer(Peer), 21, trailing, $\s),
+            float(get_peer_rating(lifetime, Perf)), KB,
        Perf#performance.average_success, Perf#performance.total_transfers]);
 format_stats(current, Peer, Perf) ->
     io:format(
       "\t~s ~.2f kB/s (~.2f success)~n",
-      [string:pad(arweave_util:format_peer(Peer), 21, trailing, $\s),
-       float(Perf#performance.current_rating),
+      [string:pad(arweave_lib_util:format_peer(Peer), 21, trailing, $\s),
+            float(get_peer_rating(current, Perf)),
        Perf#performance.average_success]).
 
 load_peers() ->
@@ -728,70 +791,99 @@ load_peers() ->
             ?LOG_INFO([{event, polling_saved_peers}, {records, length(Records)}]),
             ar:console("Polling saved peers...~n"),
             load_peers(Records),
-            recalculate_total_rating(lifetime),
-            recalculate_total_rating(current),
             ?LOG_INFO([{event, polled_saved_peers}]),
             ar:console("Polled saved peers.~n");
         {ok, {_TotalRating, Records, Tags}} ->
             ?LOG_INFO([{event, polling_saved_peers}, {records, length(Records)}]),
             ar:console("Polling saved peers...~n"),
             load_peers(Records),
-            recalculate_total_rating(lifetime),
-            recalculate_total_rating(current),
             [ ets:insert(?MODULE, {K, V}) || {K, V} <- Tags ],
             ?LOG_INFO([{event, polled_saved_peers}]),
             ar:console("Polled saved peers.~n")
     end.
 
-load_peers(Peers) when length(Peers) < 20 ->
-    arweave_util:pmap(fun load_peer/1, Peers);
+%% @doc Probe the saved peers in batches of 50. A peer that fails or does not
+%% answer in time is skipped, so no saved peer can stop ar_peers from starting.
 load_peers(Peers) ->
-    {Peers2, Peers3} = lists:split(20, Peers),
-    arweave_util:pmap(fun load_peer/1, Peers2),
-    load_peers(Peers3).
+    arweave_lib_util:batch_pmap(fun load_peer/1, Peers, 50, ?PEER_PROBE_TIMEOUT),
+    ok.
 
-load_peer({Peer, Performance}) ->
+load_peer({Peer, _Performance} = Record) ->
+    try
+        do_load_peer(Record)
+    catch Class:Reason ->
+        ?LOG_WARNING([{event, failed_to_load_saved_peer},
+                {peer, arweave_lib_util:format_peer(Peer)},
+                {class, Class}, {reason, io_lib:format("~P", [Reason, 20])}]),
+        ok
+    end.
+
+do_load_peer({Peer, Performance}) ->
     case ar_http_iface_client:get_info(Peer, network) of
         info_unavailable ->
-            ?LOG_DEBUG([{event, peer_unavailable}, {peer, arweave_util:format_peer(Peer)}]),
+            ?LOG_DEBUG([{event, peer_unavailable}, {peer, arweave_lib_util:format_peer(Peer)}]),
             ok;
         <<?NETWORK_NAME>> ->
             maybe_rotate_peer_ports(Peer),
             case Performance of
                 {performance, TotalBytes, _TotalLatency, Transfers, _Failures, Rating} ->
-                    %% For backwards compatibility.
+                    %% For backwards compatibility. The legacy Rating was the
+                    %% completed AVERAGE, while total_throughput is a running
+                    %% SUM that get_peer_rating/2 divides by total_transfers —
+                    %% scale the average back up by the transfer count, or an
+                    %% established peer reloads at Rating/Transfers and stays
+                    %% de-ranked for ~Transfers further samples.
                     set_performance(Peer, #performance{
                                              total_bytes = TotalBytes,
-                                             total_throughput = Rating,
+                        total_throughput = Rating * Transfers,
                                              total_transfers = Transfers,
-                                             average_throughput = Rating,
-                                             lifetime_rating = Rating,
-                                             current_rating = Rating
+                        average_throughput = Rating
                                             });
                 {performance, TotalBytes, _TotalLatency, Transfers, _Failures, Rating, Release} ->
-                    %% For backwards compatibility.
+                    %% For backwards compatibility; see the scaling note above.
                     set_performance(Peer, #performance{
                                              release = Release,
                                              total_bytes = TotalBytes,
-                                             total_throughput = Rating,
+                        total_throughput = Rating * Transfers,
                                              total_transfers = Transfers,
-                                             average_throughput = Rating,
-                                             lifetime_rating = Rating,
-                                             current_rating = Rating
+                        average_throughput = Rating
                                             });
                 {performance, 3,
-                 _Release, _TotalBytes, _TotalThroughput, _TotalTransfers,
-                 _AverageLatency, _AverageThroughput, _AverageSuccess, _LifetimeRating,
-                 _CurrentRating} ->
-                    %% Going forward whenever we change the #performance record we should increment the
-                    %% version field so we can match on it when doing a load. Here we're handling the
-                    %% version 3 format.
+                        Release, TotalBytes, TotalThroughput, TotalTransfers,
+                        _AverageLatency, AverageThroughput, AverageSuccess,
+                        _LifetimeRating, _CurrentRating} ->
+                    %% Version 3: drop the never-read average_latency and the
+                    %% stored ratings (now derived on read).
+                    set_performance(Peer, #performance{
+                        release = Release,
+                        total_bytes = TotalBytes,
+                        total_throughput = TotalThroughput,
+                        total_transfers = TotalTransfers,
+                        average_throughput = AverageThroughput,
+                        average_success = AverageSuccess
+                    });
+                {performance, 4,
+                        Release, TotalBytes, TotalThroughput, TotalTransfers,
+                        AverageThroughput, AverageSuccess,
+                        _LifetimeRating, _CurrentRating} ->
+                    %% Version 4: drop the stored ratings (now derived on read).
+                    set_performance(Peer, #performance{
+                        release = Release,
+                        total_bytes = TotalBytes,
+                        total_throughput = TotalThroughput,
+                        total_transfers = TotalTransfers,
+                        average_throughput = AverageThroughput,
+                        average_success = AverageSuccess
+                    });
+                #performance{ version = 5 } ->
+                    %% Written only by development builds. store_peers/0 saves
+                    %% version 3 so that a node can roll back to 2.9.6.
                     set_performance(Peer, Performance)
             end,
             ok;
         Network ->
             ?LOG_DEBUG([{event, peer_from_the_wrong_network},
-                        {peer, arweave_util:format_peer(Peer)}, {network, Network}]),
+                        {peer, arweave_lib_util:format_peer(Peer)}, {network, Network}]),
             ok
     end.
 
@@ -850,12 +942,13 @@ shift_port_map_left(PortMap, Max, N) ->
     PortMap2 = erlang:setelement(N, PortMap, element(N + 1, PortMap)),
     shift_port_map_left(PortMap2, Max, N + 1).
 
-ping_peers(Peers) when length(Peers) < 100 ->
-    arweave_util:pmap(fun ar_http_iface_client:add_peer/1, Peers);
 ping_peers(Peers) ->
-    {Send, Rest} = lists:split(100, Peers),
-    arweave_util:pmap(fun ar_http_iface_client:add_peer/1, Send),
-    ping_peers(Rest).
+    {Batch, Rest} = arweave_lib_util:split_at_most(100, Peers),
+    Result = arweave_lib_util:pmap(fun ar_http_iface_client:add_peer/1, Batch),
+    case Rest of
+        [] -> Result;
+        _ -> ping_peers(Rest)
+    end.
 
 -ifdef(AR_TEST).
 %% Do not filter out loopback IP addresses with custom port in the debug mode
@@ -876,16 +969,15 @@ is_loopback_ip({_, _, _, _}) -> false.
 -endif.
 
 score_peers(Rating) ->
-    Total = get_total_rating(Rating),
     ets:foldl(
       fun ({{peer, Peer}, Performance}, Acc) ->
               %% Bigger score increases the chances to end up on the top
               %% of the peer list, but at the same time the ranking is
               %% probabilistic to always give everyone a chance to improve
               %% in the competition (i.e., reduce the advantage gained by
-              %% being the first to earn a reputation).
-              Score = rand:uniform() * get_peer_rating(Rating, Performance)
-                  / (Total + 0.0001),
+                %% being the first to earn a reputation). (Only the relative
+                %% order matters downstream, so no normalization is needed.)
+                Score = rand:uniform() * get_peer_rating(Rating, Performance),
               [{Peer, Score} | Acc];
           (_, Acc) ->
               Acc
@@ -928,7 +1020,7 @@ rank_peers(ScoredPeers) ->
                            )].
 
 set_ranked_peers(Rating, Peers) ->
-    ets:insert(?MODULE, {{peers, Rating}, lists:sublist(Peers, ?MAX_PEERS)}).
+    ets:insert(?MODULE, {{peers, Rating}, lists:sublist(Peers, ?MAX_PEER_DISCOVERY_LIST_LEN)}).
 
 check_peer(Peer) ->
     check_peer(Peer, not is_loopback_ip(Peer)).
@@ -943,43 +1035,33 @@ check_peer(Peer, IsPeerScopeValid) ->
     end.
 
 update_rating(Peer, IsSuccess) ->
-    update_rating(Peer, undefined, undefined, 1, IsSuccess).
-update_rating(Peer, LatencyMilliseconds, DataSize, Concurrency, false)
+    update_rating(Peer, undefined, undefined, IsSuccess).
+update_rating(Peer, LatencyMilliseconds, DataSize, false)
   when LatencyMilliseconds =/= undefined; DataSize =/= undefined ->
     %% Don't credit peers for failed requests.
-    update_rating(Peer, undefined, undefined, Concurrency, false);
-update_rating(Peer, 0, _DataSize, Concurrency, IsSuccess) ->
-    update_rating(Peer, undefined, undefined, Concurrency, IsSuccess);
-update_rating(Peer, 0.0, _DataSize, Concurrency, IsSuccess) ->
-    update_rating(Peer, undefined, undefined, Concurrency, IsSuccess);
-update_rating(Peer, LatencyMilliseconds, DataSize, Concurrency, IsSuccess) ->
+    update_rating(Peer, undefined, undefined, false);
+update_rating(Peer, 0, _DataSize, IsSuccess) ->
+    update_rating(Peer, undefined, undefined, IsSuccess);
+update_rating(Peer, +0.0, _DataSize, IsSuccess) ->
+    update_rating(Peer, undefined, undefined, IsSuccess);
+update_rating(Peer, LatencyMilliseconds, DataSize, IsSuccess) ->
     Performance = get_or_init_performance(Peer),
 
     #performance{
        total_bytes = TotalBytes,
        total_throughput = TotalThroughput,
        total_transfers = TotalTransfers,
-       average_latency = AverageLatency,
        average_throughput = AverageThroughput,
-       average_success = AverageSuccess,
-       lifetime_rating = LifetimeRating,
-       current_rating = CurrentRating
+        average_success = AverageSuccess
       } = Performance,
     TotalBytes2 = case DataSize of
                       undefined -> TotalBytes;
                       _ -> TotalBytes + DataSize
                   end,
-    AverageLatency2 = case LatencyMilliseconds of
-                          undefined -> AverageLatency;
-                          _ -> arweave_util:ema(AverageLatency, LatencyMilliseconds, ?THROUGHPUT_ALPHA)
-                      end,
-    %% In order to approximate the impact of multiple concurrent requests we multiply
-    %% DataSize by the Concurrency value. We do this *only* when updating the AverageThroughput
-    %% value so that it doesn't distort the TotalThroughput.
     AverageThroughput2 = case LatencyMilliseconds of
                              undefined -> AverageThroughput;
-                             _ -> arweave_util:ema(
-                                    AverageThroughput, (DataSize * Concurrency) / LatencyMilliseconds, ?THROUGHPUT_ALPHA)
+                             _ -> arweave_lib_util:ema(
+            AverageThroughput, DataSize / LatencyMilliseconds, ?THROUGHPUT_ALPHA)
                          end,
     TotalThroughput2 = case LatencyMilliseconds of
                            undefined -> TotalThroughput;
@@ -989,38 +1071,57 @@ update_rating(Peer, LatencyMilliseconds, DataSize, Concurrency, IsSuccess) ->
                           undefined -> TotalTransfers;
                           _ -> TotalTransfers + 1
                       end,
-    AverageSuccess2 = arweave_util:ema(AverageSuccess, arweave_util:bool_to_int(IsSuccess), ?SUCCESS_ALPHA),
-    %% Rating is an estimate of the peer's effective throughput in bytes per millisecond.
-    %% 'lifetime' considers all data ever received from this peer
-    %% 'current' considers recently received data
-    LifetimeRating2 = case TotalTransfers2 > 0 of
-                          true -> (TotalThroughput2 / TotalTransfers2) * AverageSuccess2;
-                          _ -> LifetimeRating
-                      end,
-    CurrentRating2 = case AverageThroughput2 > 0 of
-                         true -> AverageThroughput2 * AverageSuccess2;
-                         _ -> CurrentRating
-                     end,
+    AverageSuccess2 = arweave_lib_util:ema(AverageSuccess, arweave_lib_util:bool_to_int(IsSuccess), ?SUCCESS_ALPHA),
     Performance2 = Performance#performance{
                      total_bytes = TotalBytes2,
                      total_throughput = TotalThroughput2,
                      total_transfers = TotalTransfers2,
-                     average_latency = AverageLatency2,
                      average_throughput = AverageThroughput2,
-                     average_success = AverageSuccess2,
-                     lifetime_rating = LifetimeRating2,
-                     current_rating = CurrentRating2
+        average_success = AverageSuccess2
                     },
-    TotalLifetimeRating = get_total_rating(lifetime),
-    TotalLifetimeRating2 = TotalLifetimeRating - LifetimeRating + LifetimeRating2,
-    TotalCurrentRating = get_total_rating(current),
-    TotalCurrentRating2 = TotalCurrentRating - CurrentRating + CurrentRating2,
-
     maybe_rotate_peer_ports(Peer),
     set_performance(Peer, Performance2),
-    set_total_rating(lifetime, TotalLifetimeRating2),
-    set_total_rating(current, TotalCurrentRating2),
     Performance2.
+
+observe_inbound_peer(Peer, Release, At) ->
+    case ets:lookup(ar_inbound_peers, Peer) of
+        [{Peer, _, StoredAt}] when StoredAt > At ->
+            ok;
+        Existing ->
+            do_observe_inbound_peer(Peer, Release, At, Existing)
+    end.
+
+do_observe_inbound_peer(Peer, Release, At, Existing) ->
+    case Existing == [] andalso
+            ets:info(ar_inbound_peers, size) >= ?MAX_INBOUND_PEERS of
+        true ->
+            ok;
+        false ->
+            ets:insert(ar_inbound_peers,
+                {Peer, normalize_inbound_release(Release), At}),
+            ok
+    end.
+
+expire_inbound_peers() ->
+    Cutoff = erlang:monotonic_time(second) - ?INBOUND_PEER_WINDOW_S,
+    ets:select_delete(ar_inbound_peers, [{{'_', '_', '$1'},
+        [{'=<', '$1', Cutoff}], [true]}]).
+
+recent_inbound_peers(Now) ->
+    Rows = try ets:tab2list(ar_inbound_peers)
+    catch error:badarg ->
+        []
+    end,
+    Cutoff = Now - ?INBOUND_PEER_WINDOW_S,
+    lists:filter(fun({_Peer, _Release, At}) ->
+        At > Cutoff andalso At =< Now
+    end, Rows).
+
+normalize_inbound_release(Release) when is_integer(Release), Release >= 0,
+        Release =< 65535 ->
+    Release;
+normalize_inbound_release(_) ->
+    unknown.
 
 maybe_add_peer(Peer, Release) ->
     maybe_rotate_peer_ports(Peer),
@@ -1040,6 +1141,16 @@ maybe_add_peer(Peer, Release) ->
             end
     end.
 
+%% @doc Return the ban duration for the given block rejection reason.
+ban_time(invalid_hash_preimage_relative) ->
+    ?BAD_HASH_PREIMAGE_BAN_TIME;
+ban_time(invalid_tx_body_relative) ->
+    ?BAD_TX_BODY_BAN_TIME;
+ban_time(invalid_poa_relative) ->
+    ?BAD_POA_BAN_TIME;
+ban_time(_Reason) ->
+    ?BAD_BLOCK_BAN_TIME.
+
 remove_peer(Reason, RemovedPeer) ->
     case Reason of
         rotated ->
@@ -1047,15 +1158,10 @@ remove_peer(Reason, RemovedPeer) ->
         _ ->
             ?LOG_DEBUG([
                         {event, remove_peer},
-                        {peer, arweave_util:format_peer(RemovedPeer)},
+                        {peer, arweave_lib_util:format_peer(RemovedPeer)},
                         {reason, Reason}
                        ])
     end,
-    Performance = get_or_init_performance(RemovedPeer),
-    TotalLifetimeRating = get_total_rating(lifetime),
-    TotalCurrentRating = get_total_rating(current),
-    set_total_rating(lifetime, TotalLifetimeRating - get_peer_rating(lifetime, Performance)),
-    set_total_rating(current, TotalCurrentRating - get_peer_rating(current, Performance)),
     ets:delete(?MODULE, {peer, RemovedPeer}),
     remove_peer_tags(RemovedPeer),
     remove_peer_port(RemovedPeer),
@@ -1098,30 +1204,47 @@ is_port_map_empty(PortMap, Max, N) ->
     end.
 
 store_peers() ->
-    case get_total_rating(lifetime) of
-        0 ->
-            ok;
-        Total ->
             Records =
                 ets:foldl(
                   fun   ({{peer, Peer}, Performance}, Acc) ->
-                          [{Peer, Performance} | Acc];
+                          [{Peer, to_saved_performance(Performance)} | Acc];
                         (_, Acc) ->
                           Acc
                   end,
                   [],
                   ?MODULE
                  ),
+    case Records of
+        [] ->
+            ok;
+        _ ->
             Tags = ets:foldl(fun ({{ar_tags, _, _, _}, _} = Tag, Acc) ->
                                      [Tag|Acc];
                                  (_, Acc) -> Acc
                              end, [], ?MODULE),
             ?LOG_INFO([{event, store_peers}
-                      , {total, Total}
                       , {records, length(Records)}
                       , {tags, length(Tags)}]),
-            ar_storage:write_term(peers, {Total, Records, Tags})
+            %% The leading 0 keeps the on-disk tuple shape older releases read
+            %% (they ignored the total-rating slot too).
+            ar_storage:write_term(peers, {0, Records, Tags})
     end.
+
+%% @doc Convert a performance record to the version 3 tuple 2.9.6 reads, so a
+%% node can roll back to it. The ratings are derived as 2.9.6 derives them.
+to_saved_performance(Performance) ->
+    #performance{
+        release = Release,
+        total_bytes = TotalBytes,
+        total_throughput = TotalThroughput,
+        total_transfers = TotalTransfers,
+        average_throughput = AverageThroughput,
+        average_success = AverageSuccess
+    } = Performance,
+    {performance, 3, Release, TotalBytes, TotalThroughput, TotalTransfers,
+        0.0, AverageThroughput, AverageSuccess,
+        get_peer_rating(lifetime, Performance),
+        get_peer_rating(current, Performance)}.
 
 %%--------------------------------------------------------------------
 %% @hidden
@@ -1179,321 +1302,3 @@ is_connected_peer(Peer) ->
         {ok, V} -> V;
         {error, _} -> false
     end.
-
-%%%===================================================================
-%%% Tests.
-%%%===================================================================
-connected_peer_test() ->
-    Peer = {100, 117, 109, 98, 1234},
-
-                                                % drop all objects from the table to start with a clean state
-    ets:delete_all_objects(?MODULE),
-
-                                                % get all peers connected, it should returns nothing by
-                                                % default because the table is empty.
-    ?assertEqual(undefined, get_connection_timestamp_peer(Peer)),
-
-                                                % manually add a new peer using set_ranked_peers function.
-                                                % the node is not connected because gun did not manage the
-                                                % connection in this test.
-    set_ranked_peers(lifetime, [Peer]),
-    set_ranked_peers(current, [Peer]),
-    ?assertEqual(false, is_connected_peer(Peer)),
-    ?assertEqual(undefined, get_connection_timestamp_peer(Peer)),
-
-                                                % force this peer to be connected using connected_peer
-                                                % function. A timestamp is created.
-    connected_peer(Peer),
-    Timestamp = get_connection_timestamp_peer(Peer),
-    ?assertEqual(true, is_connected_peer(Peer)),
-    ?assertEqual(Timestamp, get_connection_timestamp_peer(Peer)),
-    ?assertNotEqual(undefined, get_connection_timestamp_peer(Peer)),
-    ?assertEqual([Peer], get_peers(lifetime)),
-    ?assertEqual([Peer], get_peers(current)),
-
-                                                % Now remove the connection to the peer. A timestamp must
-                                                % still be there.
-    disconnected_peer(Peer),
-    ?assertEqual(false, is_connected_peer(Peer)),
-    ?assertNotEqual(undefined, get_connection_timestamp_peer(Peer)),
-    ?assertEqual([Peer], get_peers(lifetime)),
-    ?assertEqual([Peer], get_peers(current)),
-
-                                                % let modify manually the timestamp to check get_peers/1
-                                                % function, and overwrite Peer timestamp with some defined
-                                                % values.
-    Time = erlang:system_time(second),
-                                                % Go above the limit
-    Limit = Time-((?CURRENT_PEERS_LIST_FILTER+10)*60*60*24),
-    set_tag(Peer, {connection, last}, Limit),
-    ?assertEqual([], get_peers(current)),
-    ?assertEqual([Peer], get_peers(lifetime)).
-
-rotate_peer_ports_test() ->
-    Peer = {2, 2, 2, 2, 1},
-    maybe_rotate_peer_ports(Peer),
-    [{_, {PortMap, 1}}] = ets:lookup(?MODULE, {peer_ip, {2, 2, 2, 2}}),
-    ?assertEqual(1, element(1, PortMap)),
-    remove_peer(test, Peer),
-    ?assertEqual([], ets:lookup(?MODULE, {peer_ip, {2, 2, 2, 2}})),
-    maybe_rotate_peer_ports(Peer),
-    Peer2 = {2, 2, 2, 2, 2},
-    maybe_rotate_peer_ports(Peer2),
-    [{_, {PortMap2, 2}}] = ets:lookup(?MODULE, {peer_ip, {2, 2, 2, 2}}),
-    ?assertEqual(1, element(1, PortMap2)),
-    ?assertEqual(2, element(2, PortMap2)),
-    remove_peer(test, Peer),
-    [{_, {PortMap3, 2}}] = ets:lookup(?MODULE, {peer_ip, {2, 2, 2, 2}}),
-    ?assertEqual(empty_slot, element(1, PortMap3)),
-    ?assertEqual(2, element(2, PortMap3)),
-    Peer3 = {2, 2, 2, 2, 3},
-    Peer4 = {2, 2, 2, 2, 4},
-    Peer5 = {2, 2, 2, 2, 5},
-    Peer6 = {2, 2, 2, 2, 6},
-    Peer7 = {2, 2, 2, 2, 7},
-    Peer8 = {2, 2, 2, 2, 8},
-    Peer9 = {2, 2, 2, 2, 9},
-    Peer10 = {2, 2, 2, 2, 10},
-    Peer11 = {2, 2, 2, 2, 11},
-    maybe_rotate_peer_ports(Peer3),
-    maybe_rotate_peer_ports(Peer4),
-    maybe_rotate_peer_ports(Peer5),
-    maybe_rotate_peer_ports(Peer6),
-    maybe_rotate_peer_ports(Peer7),
-    maybe_rotate_peer_ports(Peer8),
-    maybe_rotate_peer_ports(Peer9),
-    maybe_rotate_peer_ports(Peer10),
-    [{_, {PortMap4, 10}}] = ets:lookup(?MODULE, {peer_ip, {2, 2, 2, 2}}),
-    ?assertEqual(empty_slot, element(1, PortMap4)),
-    ?assertEqual(2, element(2, PortMap4)),
-    ?assertEqual(10, element(10, PortMap4)),
-    maybe_rotate_peer_ports(Peer8),
-    maybe_rotate_peer_ports(Peer9),
-    maybe_rotate_peer_ports(Peer10),
-    [{_, {PortMap5, 10}}] = ets:lookup(?MODULE, {peer_ip, {2, 2, 2, 2}}),
-    ?assertEqual(empty_slot, element(1, PortMap5)),
-    ?assertEqual(2, element(2, PortMap5)),
-    ?assertEqual(3, element(3, PortMap5)),
-    ?assertEqual(9, element(9, PortMap5)),
-    ?assertEqual(10, element(10, PortMap5)),
-    maybe_rotate_peer_ports(Peer11),
-    [{_, {PortMap6, 10}}] = ets:lookup(?MODULE, {peer_ip, {2, 2, 2, 2}}),
-    ?assertEqual(element(2, PortMap5), element(1, PortMap6)),
-    ?assertEqual(3, element(2, PortMap6)),
-    ?assertEqual(4, element(3, PortMap6)),
-    ?assertEqual(5, element(4, PortMap6)),
-    ?assertEqual(11, element(10, PortMap6)),
-    maybe_rotate_peer_ports(Peer11),
-    [{_, {PortMap7, 10}}] = ets:lookup(?MODULE, {peer_ip, {2, 2, 2, 2}}),
-    ?assertEqual(element(2, PortMap5), element(1, PortMap7)),
-    ?assertEqual(3, element(2, PortMap7)),
-    ?assertEqual(4, element(3, PortMap7)),
-    ?assertEqual(5, element(4, PortMap7)),
-    ?assertEqual(11, element(10, PortMap7)),
-    remove_peer(test, Peer4),
-    [{_, {PortMap8, 10}}] = ets:lookup(?MODULE, {peer_ip, {2, 2, 2, 2}}),
-    ?assertEqual(empty_slot, element(3, PortMap8)),
-    ?assertEqual(3, element(2, PortMap8)),
-    ?assertEqual(5, element(4, PortMap8)),
-    remove_peer(test, Peer2),
-    remove_peer(test, Peer3),
-    remove_peer(test, Peer5),
-    remove_peer(test, Peer6),
-    remove_peer(test, Peer7),
-    remove_peer(test, Peer8),
-    remove_peer(test, Peer9),
-    remove_peer(test, Peer10),
-    [{_, {PortMap9, 10}}] = ets:lookup(?MODULE, {peer_ip, {2, 2, 2, 2}}),
-    ?assertEqual(11, element(10, PortMap9)),
-    remove_peer(test, Peer11),
-    ?assertEqual([], ets:lookup(?MODULE, {peer_ip, {2, 2, 2, 2}})).
-
-update_rating_test() ->
-    ets:delete_all_objects(?MODULE),
-    Peer1 = {1, 2, 3, 4, 1984},
-    Peer2 = {5, 6, 7, 8, 1984},
-
-    ?assertEqual(#performance{}, get_or_init_performance(Peer1)),
-    ?assertEqual(0, get_total_rating(lifetime)),
-    ?assertEqual(0, get_total_rating(current)),
-
-    update_rating(Peer1, true),
-    ?assertEqual(#performance{}, get_or_init_performance(Peer1)),
-    ?assertEqual(0, get_total_rating(lifetime)),
-    ?assertEqual(0, get_total_rating(current)),
-
-
-    update_rating(Peer1, false),
-    assert_performance(#performance{ average_success = 0.965 }, get_or_init_performance(Peer1)),
-    ?assertEqual(0, get_total_rating(lifetime)),
-    ?assertEqual(0, get_total_rating(current)),
-
-
-    %% Failed transfer should impact bytes or latency
-    update_rating(Peer1, 1000, 100, 1, false),
-    assert_performance(#performance{
-                          average_success = 0.9312 },
-                       get_or_init_performance(Peer1)),
-    ?assertEqual(0, get_total_rating(lifetime)),
-    ?assertEqual(0, get_total_rating(current)),
-
-
-    %% Test successful transfer
-    update_rating(Peer1, 1000, 100, 1, true),
-    assert_performance(#performance{
-                          total_bytes = 100,
-                          total_throughput = 0.1,
-                          total_transfers = 1,
-                          average_latency = 50,
-                          average_throughput = 0.005,
-                          average_success = 0.9336,
-                          lifetime_rating = 0.0934,
-                          current_rating = 0.0047 },
-                       get_or_init_performance(Peer1)),
-    ?assertEqual(0.0934, round(get_total_rating(lifetime), 4)),
-    ?assertEqual(0.0047, round(get_total_rating(current), 4)),
-
-    %% Test concurrency
-    update_rating(Peer1, 1000, 50, 10, true),
-    assert_performance(#performance{
-                          total_bytes = 150,
-                          total_throughput = 0.15,
-                          total_transfers = 2,
-                          average_latency = 97.5,
-                          average_throughput = 0.0298,
-                          average_success = 0.936,
-                          lifetime_rating = 0.0702,
-                          current_rating = 0.0278 },
-                       get_or_init_performance(Peer1)),
-    ?assertEqual(0.0702, round(get_total_rating(lifetime), 4)),
-    ?assertEqual(0.0278, round(get_total_rating(current), 4)),
-
-    %% With 2 peers total rating should be the sum of both
-    update_rating(Peer2, 1000, 100, 1, true),
-    assert_performance(#performance{
-                          total_bytes = 100,
-                          total_throughput = 0.1,
-                          total_transfers = 1,
-                          average_latency = 50,
-                          average_throughput = 0.005,
-                          average_success = 1,
-                          lifetime_rating = 0.1,
-                          current_rating = 0.005 },
-                       get_or_init_performance(Peer2)),
-    ?assertEqual(0.1702, round(get_total_rating(lifetime), 4)),
-    ?assertEqual(0.0328, round(get_total_rating(current), 4)).
-
-block_rejected_test_() ->
-    [
-     {timeout, 30, fun test_block_rejected/0}
-    ].
-
-test_block_rejected() ->
-    ar_blacklist_middleware:cleanup_ban(whereis(ar_blacklist_middleware)),
-    Peer = {127, 0, 0, 1, ar_test_node:get_unused_port()},
-    ar_peers:add_peer(Peer, -1),
-
-    ar_events:send(block, {rejected, invalid_signature, <<>>, Peer}),
-    timer:sleep(5000),
-
-    ?assertEqual(#{Peer => #performance{}}, ar_peers:get_peer_performances([Peer])),
-    ?assertEqual(not_banned, ar_blacklist_middleware:is_peer_banned(Peer)),
-
-    ar_events:send(block, {rejected, failed_to_fetch_first_chunk, <<>>, Peer}),
-    timer:sleep(5000),
-
-    ?assertEqual(
-       #{Peer => #performance{ average_success = 0.965 }},
-       ar_peers:get_peer_performances([Peer])),
-    ?assertEqual(not_banned, ar_blacklist_middleware:is_peer_banned(Peer)),
-
-    ar_events:send(block, {rejected, invalid_previous_solution_hash, <<>>, Peer}),
-    timer:sleep(5000),
-
-    ?assertEqual(#{Peer => #performance{}}, ar_peers:get_peer_performances([Peer])),
-    ?assertEqual(banned, ar_blacklist_middleware:is_peer_banned(Peer)).
-
-rate_data_test() ->
-    ets:delete_all_objects(?MODULE),
-    Peer1 = {1, 2, 3, 4, 1984},
-
-    ?assertEqual(#performance{}, get_or_init_performance(Peer1)),
-    ?assertEqual(0, get_total_rating(lifetime)),
-    ?assertEqual(0, get_total_rating(current)),
-
-    ar_peers:rate_fetched_data(Peer1, chunk, {error, timeout}, 1000000, 100, 10),
-    timer:sleep(500),
-    assert_performance(#performance{ average_success = 0.965 }, get_or_init_performance(Peer1)),
-    ?assertEqual(0, get_total_rating(lifetime)),
-    ?assertEqual(0, get_total_rating(current)),
-
-    ar_peers:rate_fetched_data(Peer1, block, 1000000, 100),
-    timer:sleep(500),
-    assert_performance(#performance{
-                          total_bytes = 100,
-                          total_throughput = 0.1,
-                          total_transfers = 1,
-                          average_latency = 50,
-                          average_throughput = 0.005,
-                          average_success = 0.9662,
-                          lifetime_rating = 0.0966,
-                          current_rating = 0.0048 },
-                       get_or_init_performance(Peer1)),
-    ?assertEqual(0.0966, round(get_total_rating(lifetime), 4)),
-    ?assertEqual(0.0048, round(get_total_rating(current), 4)),
-
-    ar_peers:rate_fetched_data(Peer1, tx, ok, 1000000, 100, 2),
-    timer:sleep(500),
-    assert_performance(#performance{
-                          total_bytes = 200,
-                          total_throughput = 0.2,
-                          total_transfers = 2,
-                          average_latency = 97.5,
-                          average_throughput = 0.0148,
-                          average_success = 0.9674,
-                          lifetime_rating = 0.0967,
-                          current_rating = 0.0143 },
-                       get_or_init_performance(Peer1)),
-    ?assertEqual(0.0967, round(get_total_rating(lifetime), 4)),
-    ?assertEqual(0.0143, round(get_total_rating(current), 4)),
-
-    ar_peers:rate_gossiped_data(Peer1, block, 1000000, 100),
-    timer:sleep(500),
-    assert_performance(#performance{
-                          total_bytes = 300,
-                          total_throughput = 0.3,
-                          total_transfers = 3,
-                          average_latency = 142.625,
-                          average_throughput = 0.019,
-                          average_success = 0.9685,
-                          lifetime_rating = 0.0969,
-                          current_rating = 0.0184 },
-                       get_or_init_performance(Peer1)),
-    ?assertEqual(0.0969, round(get_total_rating(lifetime), 4)),
-    ?assertEqual(0.0184, round(get_total_rating(current), 4)).
-
-assert_performance(Expected, Actual) ->
-    ?assertEqual(Expected#performance.total_bytes, Actual#performance.total_bytes),
-    ?assertEqual(
-       round(Expected#performance.total_throughput, 4),
-       round(Actual#performance.total_throughput, 4)),
-    ?assertEqual(Expected#performance.total_transfers, Actual#performance.total_transfers),
-    ?assertEqual(
-       round(Expected#performance.average_latency, 4),
-       round(Actual#performance.average_latency, 4)),
-    ?assertEqual(
-       round(Expected#performance.average_throughput, 4),
-       round(Actual#performance.average_throughput, 4)),
-    ?assertEqual(
-       round(Expected#performance.average_success, 4),
-       round(Actual#performance.average_success, 4)),
-    ?assertEqual(
-       round(Expected#performance.lifetime_rating, 4),
-       round(Actual#performance.lifetime_rating, 4)),
-    ?assertEqual(
-       round(Expected#performance.current_rating, 4),
-       round(Actual#performance.current_rating, 4)).
-
-round(Float, N) ->
-    Multiplier = math:pow(10, N),
-    round(Float * Multiplier) / Multiplier.

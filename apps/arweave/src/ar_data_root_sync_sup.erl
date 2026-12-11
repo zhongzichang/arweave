@@ -9,6 +9,7 @@
 -export([register_workers/0]).
 
 -include("ar_sup.hrl").
+-include_lib("arweave_storage/include/arweave_storage.hrl").
 
 %%%===================================================================
 %%% Public interface.
@@ -23,14 +24,16 @@ start_link() ->
 
 init([]) ->
     Workers = register_workers(),
-    {ok, {{one_for_one, 5, 10}, Workers}}.
+    Verification = ?CHILD(ar_data_root_verification, worker),
+    {ok, {{one_for_one, 5, 10}, Workers ++ [Verification]}}.
 
 register_workers() ->
     lists:map(
-      fun(StorageModule) ->
-              StoreID = ar_storage_module:id(StorageModule),
-              Name = ar_data_root_sync:name(StoreID),
-              ?CHILD_WITH_ARGS(ar_data_root_sync, worker, Name, [StoreID])
-      end,
-      arweave_config:storage_modules()
-     ).
+        fun(StorageModule) ->
+            #store_info{id = StoreID} =
+                arweave_storage:store_info(StorageModule),
+            Name = ar_data_root_sync:name(StoreID),
+            ?CHILD_WITH_ARGS(ar_data_root_sync, worker, Name, [StoreID])
+        end,
+        arweave_config:storage_modules()
+    ).

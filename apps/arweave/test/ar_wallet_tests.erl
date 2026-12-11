@@ -42,6 +42,11 @@ test_invalid_signature() ->
     ].
 
 %% @doc Check generated keyfiles can be retrieved.
+oversized_rsa_modulus_rejected_test() ->
+    Pub = <<255:(4096 * 8)>>,
+    Sig = <<1:(4096 * 8)>>,
+    ?assertNot(ar_wallet:verify({{rsa, 65537}, Pub}, <<"data">>, Sig)).
+
 generate_keyfile_test_() ->
     {timeout, 30, fun test_generate_keyfile/0}.
 
@@ -50,7 +55,7 @@ test_generate_keyfile() ->
         fun() ->
             KeyType = ar_serialize:binary_to_signature_type(KeyTypeEnc),
             {Priv, Pub} = ar_wallet:new_keyfile(KeyType),
-            FileName = ar_wallet:wallet_filepath(arweave_util:encode(ar_wallet:to_address(Pub))),
+            FileName = ar_wallet:wallet_filepath(arweave_lib_util:encode(ar_wallet:to_address(Pub))),
             {Priv, Pub} = ar_wallet:load_keyfile(FileName)
         end
     end,

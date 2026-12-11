@@ -9,8 +9,10 @@
 -compile(warnings_as_errors).
 -export([
     all/0,
+    environment_convert/1,
     group_order/0,
     is_function_exported/3,
+    long_argument_convert/1,
     normalize_specs/1,
     option_modules/0
 ]).
@@ -36,6 +38,7 @@ option_modules() ->
         arweave_config_options_packing,
         arweave_config_options_semaphores,
         arweave_config_options_limiter,
+        arweave_config_options_throttling,
         arweave_config_options_disk_pool,
         arweave_config_options_network,
         arweave_config_options_pool,
@@ -48,6 +51,7 @@ option_modules() ->
         arweave_config_options_verify,
         arweave_config_options_defragmentation,
         arweave_config_options_genesis,
+        arweave_config_options_testnet,
         arweave_config_options_config
     ].
 

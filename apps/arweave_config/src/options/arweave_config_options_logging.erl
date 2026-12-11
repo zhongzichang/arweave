@@ -4,6 +4,7 @@
 -behaviour(arweave_config_options).
 -export([specs/0, group_description/0, validate/0]).
 -include("arweave_config.hrl").
+-include_lib("arweave_config/include/arweave_config_deps.hrl").
 
 %% Defaults shared between the top-level [logging, X] specs and the
 %% per-handler [logging, handlers, _, X] specs. Single source of
@@ -85,15 +86,18 @@ specs() ->
             enabled => true,
             %% see: https://www.erlang.org/doc/apps/kernel/logger.html
             %% Stored as a string (list of integer); the `path` type
-            %% always returns a binary, so the handler coerces it back
-            %% to a list for the logger handler API.
+            %% returns a binary, except that defaults bypass conversion.
+            %% Keep both paths as lists for the logger handler API.
             option_key => [logging,path],
             default => "./logs",
             type => path,
             runtime => false,
             short_description => <<"Set the directory used for Arweave logs.">>,
-            handle_set => fun(_K, Path, _S, _) when is_binary(Path) ->
-                {store, binary_to_list(Path)}
+            handle_set => fun
+                (_K, Path, _S, _) when is_binary(Path) ->
+                    {store, binary_to_list(Path)};
+                (_K, Path, _S, _) when is_list(Path) ->
+                    {store, Path}
             end
         },
         #{
@@ -113,7 +117,7 @@ specs() ->
             %% see: https://www.erlang.org/doc/apps/kernel/logger_formatter.html
             option_key => [logging,formatter,max_size],
             default => ?LOG_FORMATTER_MAX_SIZE,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_FORMATTER_MAX_SIZE,
             handle_set => {
@@ -126,7 +130,7 @@ specs() ->
             %% see: https://www.erlang.org/doc/apps/kernel/logger_formatter.html
             option_key => [logging,formatter,depth],
             default => ?LOG_FORMATTER_DEPTH,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_FORMATTER_DEPTH,
             handle_set => {
@@ -139,7 +143,7 @@ specs() ->
             %% see: https://www.erlang.org/doc/apps/kernel/logger_formatter.html
             option_key => [logging,formatter,chars_limit],
             default => ?LOG_FORMATTER_CHARS_LIMIT,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_FORMATTER_CHARS_LIMIT,
             handle_set => {
@@ -152,7 +156,7 @@ specs() ->
             %% see: https://www.erlang.org/doc/apps/kernel/logger_std_h.html
             option_key => [logging,max_no_files],
             default => ?LOG_MAX_NO_FILES,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_MAX_NO_FILES,
             handle_set => {
@@ -165,7 +169,7 @@ specs() ->
             %% see: https://www.erlang.org/doc/apps/kernel/logger_std_h.html
             option_key => [logging,max_no_bytes],
             default => ?LOG_MAX_NO_BYTES,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_MAX_NO_BYTES,
             handle_set => {
@@ -190,7 +194,7 @@ specs() ->
             enabled => true,
             option_key => [logging,sync_mode_qlen],
             default => ?LOG_SYNC_MODE_QLEN,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => false,
             short_description => ?LOG_DESC_SYNC_MODE_QLEN,
             handle_set => {
@@ -202,7 +206,7 @@ specs() ->
             enabled => true,
             option_key => [logging,drop_mode_qlen],
             default => ?LOG_DROP_MODE_QLEN,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_DROP_MODE_QLEN,
             handle_set => {
@@ -214,7 +218,7 @@ specs() ->
             enabled => true,
             option_key => [logging,flush_qlen],
             default => ?LOG_FLUSH_QLEN,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_FLUSH_QLEN,
             handle_set => {
@@ -238,7 +242,7 @@ specs() ->
             enabled => true,
             option_key => [logging,burst_limit_max_count],
             default => ?LOG_BURST_LIMIT_MAX_COUNT,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_BURST_LIMIT_MAX_COUNT,
             handle_set => {
@@ -250,7 +254,7 @@ specs() ->
             enabled => true,
             option_key => [logging,burst_limit_window_time],
             default => ?LOG_BURST_LIMIT_WINDOW_TIME,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_BURST_LIMIT_WINDOW_TIME,
             handle_set => {
@@ -274,7 +278,7 @@ specs() ->
             enabled => true,
             option_key => [logging,overload_kill_qlen],
             default => ?LOG_OVERLOAD_KILL_QLEN,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_OVERLOAD_KILL_QLEN,
             handle_set => {
@@ -286,7 +290,7 @@ specs() ->
             enabled => true,
             option_key => [logging,overload_kill_mem_size],
             default => ?LOG_OVERLOAD_KILL_MEM_SIZE,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_OVERLOAD_KILL_MEM_SIZE,
             handle_set => {
@@ -298,7 +302,7 @@ specs() ->
             enabled => true,
             option_key => [logging,overload_kill_restart_after],
             default => ?LOG_OVERLOAD_KILL_RESTART_AFTER,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_OVERLOAD_KILL_RESTART_AFTER,
             handle_set => {
@@ -318,10 +322,10 @@ specs() ->
                 <<"Enable the debug-level logger handler.">>,
             handle_set => fun
                 (_,true,_,_) ->
-                    ar_logger:start_handler(arweave_debug),
+                    ?DEP(logger):start_handler(arweave_debug),
                     {store, true};
                 (_,false,_,_) ->
-                    ar_logger:stop_handler(arweave_debug),
+                    ?DEP(logger):stop_handler(arweave_debug),
                     {store, false}
             end
         },
@@ -341,7 +345,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,debug,max_no_files],
             default => ?LOG_MAX_NO_FILES,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_MAX_NO_FILES,
             handle_set => {
@@ -353,7 +357,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,debug,max_no_bytes],
             default => ?LOG_MAX_NO_BYTES,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_MAX_NO_BYTES,
             handle_set => {
@@ -365,7 +369,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,debug,sync_mode_qlen],
             default => ?LOG_SYNC_MODE_QLEN,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_SYNC_MODE_QLEN,
             handle_set => {
@@ -377,7 +381,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,debug,drop_mode_qlen],
             default => ?LOG_DROP_MODE_QLEN,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_DROP_MODE_QLEN,
             handle_set => {
@@ -389,7 +393,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,debug,flush_qlen],
             default => ?LOG_FLUSH_QLEN,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_FLUSH_QLEN,
             handle_set => {
@@ -413,7 +417,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,debug,burst_limit_max_count],
             default => ?LOG_BURST_LIMIT_MAX_COUNT,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_BURST_LIMIT_MAX_COUNT,
             handle_set => {
@@ -425,7 +429,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,debug,burst_limit_window_time],
             default => ?LOG_BURST_LIMIT_WINDOW_TIME,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_BURST_LIMIT_WINDOW_TIME,
             handle_set => {
@@ -449,7 +453,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,debug,overload_kill_qlen],
             default => ?LOG_OVERLOAD_KILL_QLEN,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_OVERLOAD_KILL_QLEN,
             handle_set => {
@@ -461,7 +465,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,debug,overload_kill_mem_size],
             default => ?LOG_OVERLOAD_KILL_MEM_SIZE,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_OVERLOAD_KILL_MEM_SIZE,
             handle_set => {
@@ -473,7 +477,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,debug,overload_kill_restart_after],
             default => ?LOG_OVERLOAD_KILL_RESTART_AFTER,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_OVERLOAD_KILL_RESTART_AFTER,
             handle_set => {
@@ -485,7 +489,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,debug,formatter,chars_limit],
             default => ?LOG_FORMATTER_CHARS_LIMIT,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_FORMATTER_CHARS_LIMIT,
             handle_set => {
@@ -497,7 +501,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,debug,formatter,depth],
             default => ?LOG_FORMATTER_DEPTH,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_FORMATTER_DEPTH,
             handle_set => {
@@ -509,7 +513,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,debug,formatter,max_size],
             default => ?LOG_FORMATTER_MAX_SIZE,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_FORMATTER_MAX_SIZE,
             handle_set => {
@@ -541,10 +545,10 @@ specs() ->
                 <<"Enable the HTTP API logger handler.">>,
             handle_set => fun
                 (_K,true,_S,_) ->
-                    ar_logger:start_handler(arweave_http_api),
+                    ?DEP(logger):start_handler(arweave_http_api),
                     {store, true};
                 (_K,false,_S,_) ->
-                    ar_logger:stop_handler(arweave_http_api),
+                    ?DEP(logger):stop_handler(arweave_http_api),
                     {store, false}
             end
         },
@@ -564,7 +568,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,http,api,max_no_files],
             default => ?LOG_MAX_NO_FILES,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_MAX_NO_FILES,
             handle_set => {
@@ -576,7 +580,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,http,api,max_no_bytes],
             default => ?LOG_MAX_NO_BYTES,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_MAX_NO_BYTES,
             handle_set => {
@@ -588,7 +592,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,http,api,sync_mode_qlen],
             default => ?LOG_SYNC_MODE_QLEN,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_SYNC_MODE_QLEN,
             handle_set => {
@@ -600,7 +604,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,http,api,drop_mode_qlen],
             default => ?LOG_DROP_MODE_QLEN,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_DROP_MODE_QLEN,
             handle_set => {
@@ -612,7 +616,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,http,api,flush_qlen],
             default => ?LOG_FLUSH_QLEN,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_FLUSH_QLEN,
             handle_set => {
@@ -636,7 +640,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,http,api,burst_limit_max_count],
             default => ?LOG_BURST_LIMIT_MAX_COUNT,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_BURST_LIMIT_MAX_COUNT,
             handle_set => {
@@ -648,7 +652,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,http,api,burst_limit_window_time],
             default => ?LOG_BURST_LIMIT_WINDOW_TIME,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_BURST_LIMIT_WINDOW_TIME,
             handle_set => {
@@ -672,7 +676,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,http,api,overload_kill_qlen],
             default => ?LOG_OVERLOAD_KILL_QLEN,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_OVERLOAD_KILL_QLEN,
             handle_set => {
@@ -684,7 +688,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,http,api,overload_kill_mem_size],
             default => ?LOG_OVERLOAD_KILL_MEM_SIZE,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_OVERLOAD_KILL_MEM_SIZE,
             handle_set => {
@@ -696,7 +700,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,http,api,overload_kill_restart_after],
             default => ?LOG_OVERLOAD_KILL_RESTART_AFTER,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_OVERLOAD_KILL_RESTART_AFTER,
             handle_set => {
@@ -720,7 +724,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,http,api,formatter,chars_limit],
             default => ?LOG_FORMATTER_CHARS_LIMIT,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_FORMATTER_CHARS_LIMIT,
             handle_set => {
@@ -732,7 +736,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,http,api,formatter,max_size],
             default => ?LOG_FORMATTER_MAX_SIZE,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_FORMATTER_MAX_SIZE,
             handle_set => {
@@ -744,7 +748,7 @@ specs() ->
             enabled => true,
             option_key => [logging,handlers,http,api,formatter,depth],
             default => ?LOG_FORMATTER_DEPTH,
-            type => pos_integer,
+            type => non_neg_integer,
             runtime => true,
             short_description => ?LOG_DESC_FORMATTER_DEPTH,
             handle_set => {

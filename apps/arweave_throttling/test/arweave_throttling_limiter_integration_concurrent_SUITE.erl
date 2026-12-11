@@ -10,6 +10,7 @@
 %%%
 %%% @end
 -module(arweave_throttling_limiter_integration_concurrent_SUITE).
+-test_category([fast]).
 -compile([export_all, nowarn_export_all]).
 
 -include_lib("common_test/include/ct.hrl").
@@ -56,7 +57,6 @@ base_config() ->
       %% fixed-capacity burst (no background drain) over the test window.
       leaky_tick_ms => 3600000,
       timestamp_cleanup_tick_ms => 3600000,
-      timestamp_cleanup_expiry => 3600000,
       tick_reduction => 1}.
 
 
@@ -76,7 +76,7 @@ init_per_testcase(TestCase, Config) ->
 
     %% Set config and start both limiter and throttling
     application:ensure_all_started(arweave_config),
-    ConfigSnapshot = arweave_config:snapshot(),
+    ConfigSnapshot = arweave_config:internal_snapshot(),
     LimiterConfig = limiter_config(TestCase),
     set_limiter_config(?GROUP_ID, LimiterConfig),
 
@@ -88,7 +88,7 @@ init_per_testcase(TestCase, Config) ->
      {limiter_config, LimiterConfig} | Config].
 
 end_per_testcase(_TestCase, Config) ->
-    ok = arweave_config:restore(?config(config_snapshot, Config)),
+    ok = arweave_config:internal_restore(?config(config_snapshot, Config)),
 
     AppsBefore = ?config(apps_before, Config),
     AppsNow = [App || {App, _Desc, _Vsn} <- application:which_applications()],
@@ -136,14 +136,14 @@ sim_single_call(LimiterRef, Peer, Now) ->
                   ThrottleReturn =
                       case arweave_throttling_path:path_to_group_id(Peer, Path) of
                           {ok, GroupID} ->
-                              Name = arweave_throttling_group:registered_name(GroupID),
-                              case arweave_throttling_group:try_throttle_call(Name, Peer) of
+                              {ok, Pid} = arweave_throttling_process:get(GroupID),
+                              case arweave_throttling_group:try_throttle_call(Pid, Peer) of
                                   {queued, Ref} ->
                                       receive
                                           {request_ready, Ref} ->
                                               queued
                                       after 500 ->
-                                              gen_server:cast(Name, {cancel_request, Peer, Ref}),
+                                              gen_server:cast(Pid, {cancel_request, Peer, Ref}),
                                               throttle_receive_timeout
                                       end;
                                   Return ->

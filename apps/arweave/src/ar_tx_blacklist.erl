@@ -16,6 +16,7 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -include_lib("arweave/include/ar.hrl").
+-include_lib("eunit/include/eunit.hrl").
 
 %% The frequency of refreshing the blacklist.
 -define(REFRESH_BLACKLISTS_FREQUENCY_MS, 10 * 60 * 1000).
@@ -74,7 +75,7 @@ is_tx_blacklisted(TXID) ->
 
 %% @doc Check whether the byte with the given global offset is blacklisted.
 is_byte_blacklisted(Offset) ->
-    ar_ets_intervals:is_inside(ar_tx_blacklist_offsets, Offset).
+    arweave_lib_ets_intervals:is_inside(ar_tx_blacklist_offsets, Offset).
 
 %% @doc Return the smallest not blacklisted byte bigger than or equal to
 %% the byte at the given global offset.
@@ -99,7 +100,7 @@ get_next_not_blacklisted_byte(Offset) ->
 
 %% @doc Return the blacklisted intervals intersecting the given range.
 get_blacklisted_intervals(Start, End) ->
-    get_blacklisted_intervals(Start, End, ar_intervals:new()).
+    get_blacklisted_intervals(Start, End, arweave_lib_intervals:new()).
 
 get_blacklisted_intervals(Start, End, Intervals) ->
     case ets:next(ar_tx_blacklist_offsets, Start) of
@@ -110,10 +111,11 @@ get_blacklisted_intervals(Start, End, Intervals) ->
                 [{Offset, Start2}] when Start2 >= End ->
                     Intervals;
                 [{Offset, Start2}] when Offset >= End ->
-                    ar_intervals:add(Intervals, End, max(Start2, Start));
+                    arweave_lib_intervals:add(Intervals, End,
+                        max(Start2, Start));
                 [{Offset, Start2}] ->
                     get_blacklisted_intervals(Offset, End,
-                            ar_intervals:add(Intervals, Offset, max(Start2, Start)));
+                            arweave_lib_intervals:add(Intervals, Offset, max(Start2, Start)));
                 [] ->
                     %% The key should have been just removed, unlucky timing.
                     get_blacklisted_intervals(Start, End, Intervals)
@@ -219,7 +221,7 @@ handle_cast(maybe_request_takedown, State) ->
 handle_cast(maybe_restore, #ar_tx_blacklist_state{ pending_restore_cursor = Cursor,
         unblacklist_timeout = UnblacklistTimeout } = State) ->
     Now = os:system_time(second),
-    arweave_util:cast_after(200, ?MODULE, maybe_restore),
+    ar_util:cast_after(200, ?MODULE, maybe_restore),
     case UnblacklistTimeout + 30000 < Now of
         true ->
             Read =
@@ -236,7 +238,7 @@ handle_cast(maybe_restore, #ar_tx_blacklist_state{ pending_restore_cursor = Curs
                 TXID ->
                     ?LOG_DEBUG([{event, preparing_transaction_unblacklisting},
                             {tags, [tx_blacklist]},
-                            {tx, arweave_util:encode(TXID)}]),
+                            {tx, arweave_lib_util:encode(TXID)}]),
                     ar_events:send(tx, {preparing_unblacklisting, TXID}),
                     {noreply, State#ar_tx_blacklist_state{ pending_restore_cursor = TXID,
                             unblacklist_timeout = Now }}
@@ -266,6 +268,9 @@ handle_cast({orphaned_tx, TXID}, State) ->
 
 handle_cast({added_tx, TXID, End, Start}, State) ->
     case ets:lookup(ar_tx_blacklist, TXID) of
+        [{TXID, End, Start}] ->
+            %% The range is blocked already, or its takedown is pending.
+            {noreply, State};
         [{TXID}] ->
             ets:insert(ar_tx_blacklist, [{TXID, End, Start}]),
             ets:insert(ar_tx_blacklist_pending_data, [{TXID}]),
@@ -310,7 +315,7 @@ handle_info({removed_range, Ref}, State) ->
 handle_info({event, tx, {ready_for_unblacklisting, TXID}}, State) ->
     ?LOG_DEBUG([{event, unblacklisting_transaction},
         {tags, [tx_blacklist]},
-        {tx, arweave_util:encode(TXID)}]),
+        {tx, arweave_lib_util:encode(TXID)}]),
     ets:delete(ar_tx_blacklist_pending_restore_headers, TXID),
     {noreply, State#ar_tx_blacklist_state{ unblacklist_timeout = os:system_time(second) }};
 
@@ -516,7 +521,7 @@ parse_binary(Binary) ->
                                     false
                             end;
                         _ ->
-                            case arweave_util:safe_decode(TXIDOrRange) of
+                            case arweave_lib_util:safe_decode(TXIDOrRange) of
                                 {error, invalid} ->
                                     ?LOG_WARNING([{event, failed_to_parse_line},
                                             {tags, [tx_blacklist]},
@@ -556,7 +561,7 @@ load_from_url(URL) ->
                 peer => {Host, Port},
                 path => binary_to_list(iolist_to_binary([Path, Query])),
                 is_peer_request => false,
-                timeout => 20000,
+                timeout => 120_000,
                 connect_timeout => 1000,
                 %% The blacklist source is supposed to be trusted
                 %% so we allow it to exceed the ?MAX_BODY_SIZE default.
@@ -610,7 +615,7 @@ request_data_takedown(State) ->
                         {error, Reason} ->
                             ?LOG_WARNING([{event, failed_to_find_blocklisted_tx_in_the_index},
                                     {tags, [tx_blacklist]},
-                                    {tx, arweave_util:encode(TXID)},
+                                    {tx, arweave_lib_util:encode(TXID)},
                                     {reason, io_lib:format("~p", [Reason])}]),
                             ets:delete(ar_tx_blacklist_pending_data, TXID),
                             ets:delete(ar_tx_blacklist, TXID),
@@ -649,10 +654,10 @@ store_state() ->
     ]).
 
 restore_offsets(End, Start) ->
-    ar_ets_intervals:delete(ar_tx_blacklist_offsets, End, Start).
+    arweave_lib_ets_intervals:delete(ar_tx_blacklist_offsets, End, Start).
 
 blacklist_offsets(End, Start, State) ->
-    ar_ets_intervals:add(ar_tx_blacklist_offsets, End, Start),
+    arweave_lib_ets_intervals:add(ar_tx_blacklist_offsets, End, Start),
     Ref = make_ref(),
     erlang:put(Ref, {range, {Start, End}}),
     ?LOG_DEBUG([{event, requesting_data_removal},
@@ -665,12 +670,12 @@ blacklist_offsets(End, Start, State) ->
     }.
 
 blacklist_offsets(TXID, End, Start, State) ->
-    ar_ets_intervals:add(ar_tx_blacklist_offsets, End, Start),
+    arweave_lib_ets_intervals:add(ar_tx_blacklist_offsets, End, Start),
     Ref = make_ref(),
     erlang:put(Ref, {tx, {TXID, Start, End}}),
     ?LOG_DEBUG([{event, requesting_tx_data_removal},
         {tags, [tx_blacklist]},
-        {tx, arweave_util:encode(TXID)},
+        {tx, arweave_lib_util:encode(TXID)},
         {s, Start},
         {e, End}]),
     ar_data_sync:request_tx_data_removal(TXID, Ref, self()),
@@ -703,3 +708,65 @@ close_dets() ->
         end,
         Names
     ).
+
+%%%===================================================================
+%%% Tests.
+%%%===================================================================
+
+-ifdef(AR_TEST).
+
+duplicate_added_tx_keeps_range_blocked_test_() ->
+    {timeout, 30, fun test_duplicate_added_tx_keeps_range_blocked/0}.
+
+%% @doc A repeated notification for a transaction blacklisted at the same
+%% offsets keeps its range blocked, even when another takedown is taken first
+%% and the original takedown completes afterwards.
+test_duplicate_added_tx_keeps_range_blocked() ->
+    with_isolated_tables(fun() ->
+        ar_test_util:run_with_mocked([
+            {ar_data_sync, request_tx_data_removal, fun(_, _, _) -> ok end}
+        ], fun() ->
+            %% Other is the transaction taken first while both are pending.
+            ets:insert(ar_tx_blacklist_pending_data, [{<< 1:256 >>},
+                                                      {<< 2:256 >>}]),
+            Other = ets:first(ar_tx_blacklist_pending_data),
+            [Dup] = [<< 1:256 >>, << 2:256 >>] -- [Other],
+            ets:delete_all_objects(ar_tx_blacklist_pending_data),
+            ets:insert(ar_tx_blacklist, [{Other}, {Dup}]),
+            {noreply, State} = handle_cast({added_tx, Dup, 200, 100},
+                                           #ar_tx_blacklist_state{}),
+            DupRef = meck:capture(first, ar_data_sync,
+                                  request_tx_data_removal, '_', 2),
+            {noreply, State2} = handle_cast({added_tx, Other, 400, 300},
+                                            State),
+            {noreply, State3} = handle_cast({added_tx, Dup, 200, 100},
+                                            State2),
+            {noreply, _} = handle_info({removed_range, DupRef}, State3),
+            ?assert(is_byte_blacklisted(150)),
+            ?assert(is_byte_blacklisted(350))
+        end)
+    end).
+
+%% @doc Run Fun on empty blacklist tables, with the blacklist server, if any,
+%% suspended, and restore the tables afterwards.
+with_isolated_tables(Fun) ->
+    Names = [ar_tx_blacklist, ar_tx_blacklist_pending_headers,
+             ar_tx_blacklist_pending_data, ar_tx_blacklist_offsets,
+             ar_tx_blacklist_pending_restore_headers],
+    Created = [Name || Name <- Names, ets:info(Name) == undefined,
+                       ets:new(Name, [ordered_set, public, named_table])
+                           == Name],
+    Saved = [{Name, ets:tab2list(Name)} || Name <- Names -- Created],
+    Server = whereis(?MODULE),
+    [ok = sys:suspend(Server) || is_pid(Server)],
+    [ets:delete_all_objects(Name) || Name <- Names],
+    try
+        Fun()
+    after
+        [ets:delete(Name) || Name <- Created],
+        [begin ets:delete_all_objects(Name), ets:insert(Name, Objects) end
+         || {Name, Objects} <- Saved],
+        [ok = sys:resume(Server) || is_pid(Server)]
+    end.
+
+-endif.

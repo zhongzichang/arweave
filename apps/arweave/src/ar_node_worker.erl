@@ -20,41 +20,28 @@
 
 -export([start_link/0, calculate_delay/1, is_mempool_or_block_cache_tx/1,
          tx_id_prefix/1, found_solution/4, pause/0,
-         start_mining/0, mine_one_block/0, mine_until_height/1]).
+         start_mining/0, mine_one_block/0]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -export([set_reward_addr/1]).
 
 -include("ar.hrl").
--include("ar_consensus.hrl").
--include("ar_pricing.hrl").
 -include("ar_data_sync.hrl").
--include("ar_vdf.hrl").
 -include("ar_mining.hrl").
 
 -include_lib("arweave_config/include/arweave_config.hrl").
-
--ifdef(LOCALNET).
--define(MINING_SERVER, ar_localnet_mining_server).
--else.
--define(MINING_SERVER, ar_mining_server).
--endif.
 
 -include_lib("eunit/include/eunit.hrl").
 
 -ifdef(AR_TEST).
 -define(PROCESS_TASK_QUEUE_FREQUENCY_MS, 10).
 -else.
--ifdef(LOCALNET).
--define(PROCESS_TASK_QUEUE_FREQUENCY_MS, 10).
--else.
 -define(PROCESS_TASK_QUEUE_FREQUENCY_MS, 200).
 -endif.
--endif.
 
-%% How long to refuse a rejected block carrying deprecated format-1
-%% transactions from the peer that supplied it.
--define(REJECTED_V1_BLOCK_IGNORE_MS, 30000).
+%% How long to refuse a block from the peer that supplied it when the other
+%% peers may still deliver it (ignore_block_from_peer/1).
+-define(BLOCK_FROM_PEER_IGNORE_MS, 30000).
 
 -define(FILTER_MEMPOOL_CHUNK_SIZE, 100).
 
@@ -80,8 +67,8 @@
 -define(COMPUTE_MINING_DIFFICULTY_INTERVAL, 10).
 -endif.
 
--ifndef(LOCALNET_BALANCE).
--define(LOCALNET_BALANCE, 1000000000000).
+-ifndef(GENESIS_BALANCE).
+-define(GENESIS_BALANCE, 1000000000000).
 -endif.
 
 %%%===================================================================
@@ -97,8 +84,9 @@ start_link() ->
 tx_id_prefix(TXID) ->
     binary:part(TXID, 0, 8).
 
-%% @doc Return true if the given transaction identifier is found in the mempool or
-%% block cache (the last ar_block:get_consensus_window_size() blocks).
+%% @doc Return true if the given transaction identifier is found in the mempool
+%% or block cache (the last arweave_lib_constants:get_consensus_window_size()
+%% blocks).
 is_mempool_or_block_cache_tx(TXID) ->
     ets:match_object(tx_prefixes, {tx_id_prefix(TXID), TXID}) /= [].
 
@@ -112,15 +100,10 @@ found_solution(Source, Solution, PoACache, PoA2Cache) ->
 start_mining() ->
     gen_server:cast(?MODULE, start_mining).
 
-%% @doc Mine until a block is found. The default server may produce several block
-%% candidates (happens often in tests). The localnet mining server only produces
-%% one candidate and one block.
+%% @doc Mine until a block is found. The mining server may produce several block
+%% candidates (happens often in tests).
 mine_one_block() ->
     gen_server:cast(?MODULE, mine_one_block).
-
-%% @doc Mine blocks until the given height is reached.
-mine_until_height(Height) ->
-    gen_server:cast(?MODULE, {mine_until_height, Height}).
 
 %% @doc Pause the mining server.
 pause() ->
@@ -177,7 +160,7 @@ init([]) ->
             arweave_config:set([genesis, init], false),
             MiningAddr = arweave_config:get([mining, address]),
             Diff = arweave_config:get([genesis, difficulty]),
-            InitialBalance = ?AR(?LOCALNET_BALANCE),
+            InitialBalance = ?AR(?GENESIS_BALANCE),
             [B0] = ar_weave:init([{MiningAddr, InitialBalance, <<>>}],
                                  ar_retarget:switch_to_linear_diff(Diff)),
             RootHash0 = B0#block.wallet_list,
@@ -213,7 +196,6 @@ init([]) ->
            miner_state => undefined,
            io_threads => [],
            automine => false,
-           mine_until_height => undefined,
            tags => [],
            blocks_missing_txs => sets:new(),
            missing_txs_lookup_processes => #{},
@@ -247,9 +229,9 @@ block_index_not_found(BI) ->
     {Last, _, _} = hd(BI),
     {First, _, _} = lists:last(BI),
     ar:console("~n~n\tThe local state is missing the target block. Available height range: ~p to ~p.~n",
-               [arweave_util:encode(First), arweave_util:encode(Last)]),
+               [arweave_lib_util:encode(First), arweave_lib_util:encode(Last)]),
     ?LOG_INFO([{event, local_state_missing_target},
-               {first, arweave_util:encode(First)}, {last, arweave_util:encode(Last)}]),
+               {first, arweave_lib_util:encode(First)}, {last, arweave_lib_util:encode(Last)}]),
     timer:sleep(1000),
     init:stop(1).
 
@@ -275,7 +257,7 @@ validate_trusted_peers(Peers) ->
             %% wrong-network peers. Runs during sup tree boot, before
             %% `arweave_config:runtime/0' freezes static specs.
             ok = arweave_config:set([peers, trusted],
-                                    [arweave_util:format_peer(Peer) || Peer <- ValidPeers]),
+                                    [arweave_lib_util:format_peer(Peer) || Peer <- ValidPeers]),
             case arweave_config:get([features, time_syncing]) of
                 true ->
                     validate_clock_sync(ValidPeers);
@@ -291,14 +273,14 @@ filter_valid_peers(Peers) ->
               case ar_http_iface_client:get_info(Peer, network) of
                   info_unavailable ->
                       io:format("~n\tPeer ~s is not available.~n~n",
-                                [arweave_util:format_peer(Peer)]),
+                                [arweave_lib_util:format_peer(Peer)]),
                       false;
                   <<?NETWORK_NAME>> ->
                       true;
                   _ ->
                       io:format(
                         "~n\tPeer ~s does not belong to the network ~s.~n~n",
-                        [arweave_util:format_peer(Peer), ?NETWORK_NAME]
+                        [arweave_lib_util:format_peer(Peer), ?NETWORK_NAME]
                        ),
                       false
               end
@@ -332,12 +314,12 @@ validate_clock_sync(Peers) ->
                                     {error, Err} ->
                                         ar:console(
                                           "Failed to get time from peer ~s: ~p.",
-                                          [arweave_util:format_peer(Peer), Err]
+                                          [arweave_lib_util:format_peer(Peer), Err]
                                          ),
                                         false
                                 end
                         end,
-    Responses = arweave_util:pmap(ValidatePeerClock, [P || P <- Peers, not is_pid(P)]),
+    Responses = arweave_lib_util:pmap(ValidatePeerClock, [P || P <- Peers, not is_pid(P)]),
     case clock_sync_ok(Responses) of
         true ->
             ok;
@@ -363,7 +345,7 @@ clock_sync_ok(Responses) ->
 
 log_peer_clock_diff(Peer, Delta) ->
     Warning = "Your local clock deviates from peer ~s by ~B seconds or more.",
-    WarningArgs = [arweave_util:format_peer(Peer), Delta],
+    WarningArgs = [arweave_lib_util:format_peer(Peer), Delta],
     io:format(Warning, WarningArgs),
     ?LOG_WARNING(Warning, WarningArgs).
 
@@ -411,7 +393,7 @@ handle_cast(process_task_queue, #{ task_queue := TaskQueue } = State) ->
             gen_server:cast(self(), process_task_queue),
             handle_task(Task, State#{ task_queue => TaskQueue2 });
         false ->
-            arweave_util:cast_after(?PROCESS_TASK_QUEUE_FREQUENCY_MS, ?MODULE, process_task_queue),
+            ar_util:cast_after(?PROCESS_TASK_QUEUE_FREQUENCY_MS, ?MODULE, process_task_queue),
             {noreply, State}
     end;
 
@@ -462,11 +444,216 @@ handle_info({event, node_state, _Event}, State) ->
     {noreply, State};
 
 handle_info({event, nonce_limiter, initialized}, State) ->
-    [{_, {Height, Blocks, BI, _CustomDir}}] = ets:lookup(node_state, join_state),
+    [{_, {Height, Blocks, BI, CustomDir}}] = ets:lookup(node_state, join_state),
+    StartFromLocalState = arweave_config:get([join, start_from_latest_state])
+            orelse arweave_config:get([join, start_from_block]) /= not_set,
+    Source =
+        case {StartFromLocalState, CustomDir} of
+            {false, _} -> peers;
+            {true, not_set} -> local;
+            {true, _} -> {snapshot, CustomDir}
+        end,
+    %% Every on-chain block below the ones we cache must be in the ECDSA
+    %% settled set.
+    case ar_ecdsa_settled:initialize(BI, Blocks, Source) of
+        ok ->
+            {noreply, complete_join(Height, Blocks, BI, State)};
+        {error, {ecdsa_settled_peer_set_mismatch, Peer, Peer2, SetHeight}} ->
+            ecdsa_settled_peer_set_mismatch(Peer, Peer2, SetHeight),
+            {noreply, State};
+        {error, Reason} ->
+            ecdsa_settled_set_not_found(Reason),
+            {noreply, State}
+    end;
+
+handle_info({event, nonce_limiter, {invalid, H, Code}}, State) ->
+    ?LOG_WARNING([{event, received_block_with_invalid_nonce_limiter_chain},
+                  {block, arweave_lib_util:encode(H)}, {code, Code}]),
+    ar_block_cache:remove(block_cache, H),
+    ar_ignore_registry:add(H),
+    gen_server:cast(?MODULE, apply_block),
+    {noreply, maps:remove({nonce_limiter_validation_scheduled, H}, State)};
+
+handle_info({event, nonce_limiter, {valid, H}}, State) ->
+    ?LOG_INFO([{event, vdf_validation_successful}, {block, arweave_lib_util:encode(H)}]),
+    ar_block_cache:mark_nonce_limiter_validated(block_cache, H),
+    gen_server:cast(?MODULE, apply_block),
+    {noreply, maps:remove({nonce_limiter_validation_scheduled, H}, State)};
+
+handle_info({event, nonce_limiter, {validation_error, H}}, State) ->
+    ?LOG_WARNING([{event, vdf_validation_error}, {block, arweave_lib_util:encode(H)}]),
+    ar_block_cache:remove(block_cache, H),
+    gen_server:cast(?MODULE, apply_block),
+    {noreply, maps:remove({nonce_limiter_validation_scheduled, H}, State)};
+
+handle_info({event, nonce_limiter, {refuse_validation, H}}, State) ->
+    ar_util:cast_after(500, ?MODULE, apply_block),
+    {noreply, maps:remove({nonce_limiter_validation_scheduled, H}, State)};
+
+handle_info({event, nonce_limiter, _}, State) ->
+    {noreply, State};
+
+handle_info({tx_ready_for_mining, #tx{ id = TXID }}, State) ->
+    %% Skip the transaction if it left the mempool in the meantime.
+    case ar_mempool:get_tx(TXID) of
+        not_found ->
+            ok;
+        TX ->
+            ar_mempool:add_tx(TX, ready_for_mining),
+            ar_events:send(tx, {ready_for_mining, TX})
+    end,
+    {noreply, State};
+
+handle_info({event, block, {new, Block, _Source}}, State)
+  when length(Block#block.txs) > ?BLOCK_TX_COUNT_LIMIT ->
+    ?LOG_WARNING([{event, received_block_with_too_many_txs},
+                  {block, arweave_lib_util:encode(Block#block.indep_hash)}, {txs, length(Block#block.txs)}]),
+    {noreply, State};
+
+handle_info({event, block, {new, B, _Source}}, State) ->
+    H = B#block.indep_hash,
+    %% Record the block in the block cache. Schedule an application of the
+    %% earliest not validated block from the longest chain, if any.
+    case ar_block_cache:get(block_cache, H) of
+        not_found ->
+            case ar_block_cache:get(block_cache, B#block.previous_block) of
+                not_found ->
+                    %% The cache should have been just pruned and this block is old.
+                    ?LOG_WARNING([{event, block_cache_missing_block},
+                                  {previous_block, arweave_lib_util:encode(B#block.previous_block)},
+                                  {previous_height, B#block.height - 1},
+                                  {block, arweave_lib_util:encode(H)}]),
+                    ar_ignore_registry:remove(H),
+                    {noreply, State};
+                _PrevB ->
+                    State2 = may_be_report_double_signing(B, State),
+                    ar_block_cache:add(block_cache, B),
+                    gen_server:cast(?MODULE, apply_block),
+                    {noreply, State2}
+            end;
+        _ ->
+            %% The block's already received from a different peer or
+            %% fetched by ar_poller.
+            {noreply, State}
+    end;
+
+handle_info({event, block, {mined_block_received, H, ReceiveTimestamp}}, State) ->
+    ar_block_cache:update_timestamp(block_cache, H, ReceiveTimestamp),
+    {noreply, State};
+
+handle_info({event, block, _}, State) ->
+    {noreply, State};
+
+%% Add the new waiting transaction to the server state.
+handle_info({event, tx, {new, TX, _Source}}, State) ->
+    TXID = TX#tx.id,
+    %% A block may have taken the transaction after it was validated.
+    case ar_mempool:has_tx(TXID) orelse is_recent_tx(TXID) of
+        false ->
+            InitialStatus =
+                case maps:get(automine, State) of
+                    false ->
+                        ready_for_mining;
+                    true ->
+                        waiting
+                end,
+            ar_mempool:add_tx(TX, InitialStatus),
+            case ar_mempool:has_tx(TXID) of
+                true ->
+                    case maps:get(automine, State) of
+                        true ->
+                            %% Do not include transactions into blocks until
+                            %% they had time to propagate around the network.
+                            start_tx_mining_timer(TX);
+                        false ->
+                            ok
+                    end;
+                false ->
+                    %% The transaction has been dropped because more valuable transactions
+                    %% exceed the mempool limit.
+                    ok
+            end,
+            {noreply, State};
+        true ->
+            {noreply, State}
+    end;
+
+handle_info({event, tx, {emitting_scheduled, Utility, TXID}}, State) ->
+    ar_mempool:del_from_propagation_queue(Utility, TXID),
+    {noreply, State};
+
+%% Add the transaction to the mining pool, to be included in the mined block.
+handle_info({event, tx, {ready_for_mining, TX}}, State) ->
+    ar_mempool:add_tx(TX, ready_for_mining),
+    {noreply, State};
+
+handle_info({event, tx, _}, State) ->
+    {noreply, State};
+
+handle_info({'DOWN', _Ref, process, PID, Reason}, State) ->
+    #{
+      blocks_missing_txs := Set,
+      missing_txs_lookup_processes := Map
+     } = State,
+    BH = maps:get(PID, Map),
+    case Reason of
+        normal ->
+            ok;
+        _ ->
+            ?LOG_WARNING([{event, missing_txs_lookup_failed},
+                    {block, arweave_lib_util:encode(BH)},
+                    {reason, io_lib:format("~p", [Reason])}]),
+            gen_server:cast(?MODULE, {missing_txs_not_found, BH})
+    end,
+    {noreply, State#{
+                     missing_txs_lookup_processes => maps:remove(PID, Map),
+                     blocks_missing_txs => sets:del_element(BH, Set)
+                    }};
+
+handle_info({'EXIT', _PID, normal}, State) ->
+    {noreply, State};
+
+%% Make sure we terminate when ar_account_tree terminates.
+handle_info({'EXIT', PID, Reason}, #{ account_tree_pid := PID } = State) ->
+    ?LOG_ERROR([{event, account_tree_terminated},
+                {reason, io_lib:format("~p", [Reason])}]),
+    {stop, {account_tree_terminated, Reason}, State};
+
+handle_info(shutdown, State) ->
+    {stop, shutdown, State};
+
+handle_info(Info, State) ->
+    ?LOG_ERROR([{event, unhandled_info}, {module, ?MODULE}, {message, Info}]),
+    {noreply, State}.
+
+terminate(Reason, _State) ->
+    case ets:lookup(node_state, is_joined) of
+        [{_, true}] ->
+            [{mempool_size, MempoolSize}] = ets:lookup(node_state, mempool_size),
+            Mempool =
+                gb_sets:fold(
+                  fun({_Utility, TXID, Status}, Acc) ->
+                          maps:put(TXID, {ar_mempool:get_tx(TXID), Status}, Acc)
+                  end,
+                  #{},
+                  ar_mempool:get_priority_set()
+                 ),
+            dump_mempool(Mempool, MempoolSize);
+        _ ->
+            ok
+    end,
+    ?LOG_INFO([{event, ar_node_worker_terminated}, {reason, Reason}]).
+
+%%%===================================================================
+%%% Private functions.
+%%%===================================================================
+
+%% @doc Make the node join the network at the tip of BI.
+complete_join(Height, Blocks, BI, State) ->
     ar_storage:store_block_index(BI),
     RecentBI = lists:sublist(BI, ?BLOCK_INDEX_HEAD_LEN),
     Current = element(1, hd(RecentBI)),
-    RecentBlocks = lists:sublist(Blocks, ar_block:get_consensus_window_size()),
+    RecentBlocks = lists:sublist(Blocks, arweave_lib_constants:get_consensus_window_size()),
     RecentBlocks2 = set_poa_caches(RecentBlocks),
     ar_block_cache:initialize_from_list(block_cache, RecentBlocks2),
     B = hd(RecentBlocks2),
@@ -516,183 +703,44 @@ handle_info({event, nonce_limiter, initialized}, State) ->
                             {scheduled_price_per_gib_minute, B#block.scheduled_price_per_gib_minute},
                             {merkle_rebase_support_threshold, get_merkle_rebase_threshold(B)}
                            ]),
+    %% Drop the loaded mempool transactions the recent blocks have taken.
+    gen_server:cast(self(),
+            {filter_mempool, lists:reverse(ar_mempool:get_all_txids())}),
     SearchSpaceUpperBound = ar_node:get_partition_upper_bound(B#block.height, RecentBI),
     ar_events:send(node_state, {search_space_upper_bound, SearchSpaceUpperBound}),
     ar_events:send(node_state, {initialized, B}),
     ar_events:send(node_state, {checkpoint_block,
                                 ar_block_cache:get_checkpoint_block(RecentBI)}),
     ar:console("Joined the Arweave network successfully at the block ~s, height ~B.~n",
-               [arweave_util:encode(Current), Height]),
-    ?LOG_INFO([{event, joined_the_network}, {block, arweave_util:encode(Current)},
+               [arweave_lib_util:encode(Current), Height]),
+    ?LOG_INFO([{event, joined_the_network}, {block, arweave_lib_util:encode(Current)},
                {height, Height}]),
     ets:delete(node_state, join_state),
-    {noreply, maybe_reset_miner(State)};
+    maybe_reset_miner(State).
 
-handle_info({event, nonce_limiter, {invalid, H, Code}}, State) ->
-    ?LOG_WARNING([{event, received_block_with_invalid_nonce_limiter_chain},
-                  {block, arweave_util:encode(H)}, {code, Code}]),
-    ar_block_cache:remove(block_cache, H),
-    ar_ignore_registry:add(H),
-    gen_server:cast(?MODULE, apply_block),
-    {noreply, maps:remove({nonce_limiter_validation_scheduled, H}, State)};
+ecdsa_settled_set_not_found(Reason) ->
+    ar:console("~n~n\tThe local state has no ECDSA settled set matching the "
+               "block index. Restart the node without start_from_latest_state "
+               "and start_from_block to download the set from the trusted "
+               "peers.~n"),
+    ?LOG_WARNING([{event, ecdsa_settled_set_not_found},
+                  {reason, io_lib:format("~p", [Reason])}]),
+    timer:sleep(1000),
+    init:stop(1).
 
-handle_info({event, nonce_limiter, {valid, H}}, State) ->
-    ?LOG_INFO([{event, vdf_validation_successful}, {block, arweave_util:encode(H)}]),
-    ar_block_cache:mark_nonce_limiter_validated(block_cache, H),
-    gen_server:cast(?MODULE, apply_block),
-    {noreply, maps:remove({nonce_limiter_validation_scheduled, H}, State)};
-
-handle_info({event, nonce_limiter, {validation_error, H}}, State) ->
-    ?LOG_WARNING([{event, vdf_validation_error}, {block, arweave_util:encode(H)}]),
-    ar_block_cache:remove(block_cache, H),
-    gen_server:cast(?MODULE, apply_block),
-    {noreply, maps:remove({nonce_limiter_validation_scheduled, H}, State)};
-
-handle_info({event, nonce_limiter, {refuse_validation, H}}, State) ->
-    arweave_util:cast_after(500, ?MODULE, apply_block),
-    {noreply, maps:remove({nonce_limiter_validation_scheduled, H}, State)};
-
-handle_info({event, nonce_limiter, _}, State) ->
-    {noreply, State};
-
-handle_info({tx_ready_for_mining, TX}, State) ->
-    ar_mempool:add_tx(TX, ready_for_mining),
-    ar_events:send(tx, {ready_for_mining, TX}),
-    {noreply, State};
-
-handle_info({event, block, {new, Block, _Source}}, State)
-  when length(Block#block.txs) > ?BLOCK_TX_COUNT_LIMIT ->
-    ?LOG_WARNING([{event, received_block_with_too_many_txs},
-                  {block, arweave_util:encode(Block#block.indep_hash)}, {txs, length(Block#block.txs)}]),
-    {noreply, State};
-
-handle_info({event, block, {new, B, _Source}}, State) ->
-    H = B#block.indep_hash,
-    %% Record the block in the block cache. Schedule an application of the
-    %% earliest not validated block from the longest chain, if any.
-    case ar_block_cache:get(block_cache, H) of
-        not_found ->
-            case ar_block_cache:get(block_cache, B#block.previous_block) of
-                not_found ->
-                    %% The cache should have been just pruned and this block is old.
-                    ?LOG_WARNING([{event, block_cache_missing_block},
-                                  {previous_block, arweave_util:encode(B#block.previous_block)},
-                                  {previous_height, B#block.height - 1},
-                                  {block, arweave_util:encode(H)}]),
-                    ar_ignore_registry:remove(H),
-                    {noreply, State};
-                _PrevB ->
-                    State2 = may_be_report_double_signing(B, State),
-                    ar_block_cache:add(block_cache, B),
-                    gen_server:cast(?MODULE, apply_block),
-                    {noreply, State2}
-            end;
-        _ ->
-            %% The block's already received from a different peer or
-            %% fetched by ar_poller.
-            {noreply, State}
-    end;
-
-handle_info({event, block, {mined_block_received, H, ReceiveTimestamp}}, State) ->
-    ar_block_cache:update_timestamp(block_cache, H, ReceiveTimestamp),
-    {noreply, State};
-
-handle_info({event, block, _}, State) ->
-    {noreply, State};
-
-%% Add the new waiting transaction to the server state.
-handle_info({event, tx, {new, TX, _Source}}, State) ->
-    TXID = TX#tx.id,
-    case ar_mempool:has_tx(TXID) of
-        false ->
-            InitialStatus =
-                case maps:get(automine, State) of
-                    false ->
-                        ready_for_mining;
-                    true ->
-                        waiting
-                end,
-            ar_mempool:add_tx(TX, InitialStatus),
-            case ar_mempool:has_tx(TXID) of
-                true ->
-                    case maps:get(automine, State) of
-                        true ->
-                            %% Do not include transactions into blocks until
-                            %% they had time to propagate around the network.
-                            start_tx_mining_timer(TX);
-                        false ->
-                            ok
-                    end;
-                false ->
-                    %% The transaction has been dropped because more valuable transactions
-                    %% exceed the mempool limit.
-                    ok
-            end,
-            {noreply, State};
-        true ->
-            {noreply, State}
-    end;
-
-handle_info({event, tx, {emitting_scheduled, Utility, TXID}}, State) ->
-    ar_mempool:del_from_propagation_queue(Utility, TXID),
-    {noreply, State};
-
-%% Add the transaction to the mining pool, to be included in the mined block.
-handle_info({event, tx, {ready_for_mining, TX}}, State) ->
-    ar_mempool:add_tx(TX, ready_for_mining),
-    {noreply, State};
-
-handle_info({event, tx, _}, State) ->
-    {noreply, State};
-
-handle_info({'DOWN', _Ref, process, PID, _Info}, State) ->
-    #{
-      blocks_missing_txs := Set,
-      missing_txs_lookup_processes := Map
-     } = State,
-    BH = maps:get(PID, Map),
-    {noreply, State#{
-                     missing_txs_lookup_processes => maps:remove(PID, Map),
-                     blocks_missing_txs => sets:del_element(BH, Set)
-                    }};
-
-handle_info({'EXIT', _PID, normal}, State) ->
-    {noreply, State};
-
-%% Make sure we terminate when ar_account_tree terminates.
-handle_info({'EXIT', PID, Reason}, #{ account_tree_pid := PID } = State) ->
-    ?LOG_ERROR([{event, account_tree_terminated},
-                {reason, io_lib:format("~p", [Reason])}]),
-    {stop, {account_tree_terminated, Reason}, State};
-
-handle_info(shutdown, State) ->
-    {stop, shutdown, State};
-
-handle_info(Info, State) ->
-    ?LOG_ERROR([{event, unhandled_info}, {module, ?MODULE}, {message, Info}]),
-    {noreply, State}.
-
-terminate(Reason, _State) ->
-    case ets:lookup(node_state, is_joined) of
-        [{_, true}] ->
-            [{mempool_size, MempoolSize}] = ets:lookup(node_state, mempool_size),
-            Mempool =
-                gb_sets:fold(
-                  fun({_Utility, TXID, Status}, Acc) ->
-                          maps:put(TXID, {ar_mempool:get_tx(TXID), Status}, Acc)
-                  end,
-                  #{},
-                  ar_mempool:get_priority_set()
-                 ),
-            dump_mempool(Mempool, MempoolSize);
-        _ ->
-            ok
-    end,
-    ?LOG_INFO([{event, ar_node_worker_terminated}, {reason, Reason}]).
-
-%%%===================================================================
-%%% Private functions.
-%%%===================================================================
+ecdsa_settled_peer_set_mismatch(Peer, Peer2, Height) ->
+    ar:console("~n~n\tThe ECDSA settled set of the trusted peer ~s does not "
+               "match the set of the trusted peer ~s at the height ~B. Find "
+               "out which one is wrong and restart the node without it among "
+               "the trusted peers.~n",
+               [arweave_lib_util:format_peer(Peer),
+                arweave_lib_util:format_peer(Peer2), Height]),
+    ?LOG_ERROR([{event, ecdsa_settled_peer_set_mismatch},
+                {peer, arweave_lib_util:format_peer(Peer)},
+                {peer2, arweave_lib_util:format_peer(Peer2)},
+                {height, Height}]),
+    timer:sleep(1000),
+    init:stop(1).
 
 record_metrics() ->
     [{mempool_size, MempoolSize}] = ets:lookup(node_state, mempool_size),
@@ -705,7 +753,7 @@ record_mempool_size_metrics({HeaderSize, DataSize}) ->
     arweave_metrics:gauge_set(mempool_data_size_bytes, DataSize).
 
 may_be_initialize_nonce_limiter([#block{ height = Height } = B | Blocks], BI) ->
-    case Height + 1 == ar_fork:height_2_6() of
+    case Height + 1 == arweave_lib_constants:height_2_6() of
         true ->
             {Seed, PartitionUpperBound, _TXRoot} =
                 case ar_node:get_block_index_upper_bound(Height, BI) of
@@ -753,6 +801,18 @@ handle_task({cache_missing_txs, BH, TXs}, State) ->
             {noreply, State}
     end;
 
+handle_task({missing_txs_not_found, BH}, State) ->
+    case ar_block_cache:get_block_and_status(block_cache, BH) of
+        {B, {{not_validated, _}, _}} ->
+            %% Let the other peers deliver the block.
+            ar_block_cache:remove(block_cache, BH),
+            ignore_block_from_peer(B),
+            gen_server:cast(?MODULE, apply_block);
+        _ ->
+            ok
+    end,
+    {noreply, State};
+
 handle_task(start_mining, State) ->
     {noreply, start_mining(State#{ automine => true })};
 
@@ -764,18 +824,14 @@ handle_task(mine_one_block, State) ->
             {noreply, State}
     end;
 
-handle_task({mine_until_height, Height}, State) ->
-    {noreply, start_mining(State#{ mine_until_height => {height, Height}, automine => true })};
-
 handle_task(pause, State) ->
     case maps:get(miner_state, State) of
         undefined ->
             ok;
         _ ->
-            ?MINING_SERVER:pause()
+            ar_mining_server:pause()
     end,
-    {noreply, State#{ miner_state => undefined, automine => false,
-                      mine_until_height => undefined }};
+    {noreply, State#{ miner_state => undefined, automine => false }};
 
 handle_task({filter_mempool, Mempool}, State) ->
     {ok, List, RemainingMempool} = ar_mempool:take_chunk(Mempool, ?FILTER_MEMPOOL_CHUNK_SIZE),
@@ -839,9 +895,9 @@ handle_task(compute_mining_difficulty, State) ->
         undefined ->
             ok;
         _ ->
-            ?MINING_SERVER:set_difficulty(Diff)
+            ar_mining_server:set_difficulty(Diff)
     end,
-    arweave_util:cast_after((?COMPUTE_MINING_DIFFICULTY_INTERVAL) * 1000, ?MODULE,
+    ar_util:cast_after((?COMPUTE_MINING_DIFFICULTY_INTERVAL) * 1000, ?MODULE,
                        compute_mining_difficulty),
     {noreply, State};
 
@@ -852,23 +908,28 @@ handle_task(Msg, State) ->
                ]),
     {noreply, State}.
 
+%% @doc Return the anchors of the last get_max_tx_anchor_depth() blocks and
+%% the identifiers of the transactions of all the given (up to
+%% 2 * get_max_tx_anchor_depth()) blocks.
 get_block_anchors_and_recent_txs_map(BlockTXPairs) ->
-    lists:foldr(
-      fun({BH, L}, {Acc1, Acc2}) ->
-              Acc3 =
+    Depth = arweave_lib_constants:get_max_tx_anchor_depth(),
+    BlockAnchors = [BH || {BH, _} <- lists:sublist(BlockTXPairs, Depth)],
+    RecentTXMap =
+        lists:foldl(
+          fun({_BH, L}, Acc) ->
                   lists:foldl(
-                    fun({{TXID, _}, _}, Acc4) ->
+                    fun({{TXID, _}, _}, Acc2) ->
                             %% We use a map instead of a set here because it is faster.
-                            maps:put(TXID, ok, Acc4)
+                            maps:put(TXID, ok, Acc2)
                     end,
-                    Acc2,
+                    Acc,
                     L
-                   ),
-              {[BH | Acc1], Acc3}
-      end,
-      {[], #{}},
-      lists:sublist(BlockTXPairs, ar_block:get_max_tx_anchor_depth())
-     ).
+                   )
+          end,
+          #{},
+          lists:sublist(BlockTXPairs, 2 * Depth)
+         ),
+    {BlockAnchors, RecentTXMap}.
 
 get_max_block_size([_SingleElement]) ->
     0;
@@ -903,7 +964,7 @@ apply_block({B, [PrevB | _PrevBlocks], {{not_validated, awaiting_nonce_limiter_v
             {noreply, State};
         false ->
             ?LOG_DEBUG([{event, schedule_nonce_limiter_validation},
-                        {block, arweave_util:encode(B#block.indep_hash)}]),
+                        {block, arweave_lib_util:encode(B#block.indep_hash)}]),
             request_nonce_limiter_validation(B, PrevB),
             {noreply, State#{ {nonce_limiter_validation_scheduled, H} => true }}
     end;
@@ -918,20 +979,20 @@ maybe_rebase(#{ pending_rebase := {PrevH, H} } = State) ->
             case get_cached_solution(H, State) of
                 not_found ->
                     ?LOG_WARNING([{event, failed_to_find_cached_solution_for_rebasing},
-                                  {h, arweave_util:encode(H)},
-                                  {prev_h, arweave_util:encode(PrevH)}]),
+                                  {h, arweave_lib_util:encode(H)},
+                                  {prev_h, arweave_lib_util:encode(PrevH)}]),
                     {noreply, State};
                 Args ->
                     SolutionH = (element(2, Args))#mining_solution.solution_hash,
                     ?LOG_INFO([{event, rebasing_block},
-                               {h, arweave_util:encode(H)},
-                               {prev_h, arweave_util:encode(PrevH)},
-                               {solution_h, arweave_util:encode(SolutionH)},
+                               {h, arweave_lib_util:encode(H)},
+                               {prev_h, arweave_lib_util:encode(PrevH)},
+                               {solution_h, arweave_lib_util:encode(SolutionH)},
                                {expected_new_height, PrevB#block.height + 1}]),
                     ar:console("Rebasing block ~s (solution ~s, previous block ~s, height ~B).",
                                [
-                                arweave_util:encode(H), arweave_util:encode(SolutionH),
-                                arweave_util:encode(PrevH), PrevB#block.height + 1
+                                arweave_lib_util:encode(H), arweave_lib_util:encode(SolutionH),
+                                arweave_lib_util:encode(PrevH), PrevB#block.height + 1
                                ]),
                     handle_found_solution(Args, PrevB, State, true)
             end;
@@ -999,7 +1060,7 @@ apply_block(B, PrevBlocks, Timestamp, State) ->
     case sets:is_element(B#block.indep_hash, BlocksMissingTXs) of
         true ->
             ?LOG_DEBUG([{event, block_is_missing_txs},
-                        {block, arweave_util:encode(B#block.indep_hash)}]),
+                        {block, arweave_lib_util:encode(B#block.indep_hash)}]),
             %% We do not have some of the transactions from this block,
             %% searching for them at the moment.
             {noreply, State};
@@ -1020,10 +1081,9 @@ apply_block2(BShadow, PrevBlocks, Timestamp, State) ->
         _ ->
             ?LOG_INFO([{event, missing_txs_for_block}, {count, length(MissingTXIDs)}]),
             Self = self(),
-            monitor(
-              process,
-              PID = spawn(fun() -> get_missing_txs_and_retry(BShadow, Self) end)
-             ),
+            BShadow2 = BShadow#block{ txs = TXs },
+            PID = spawn(fun() -> get_missing_txs_and_retry(BShadow2, Self) end),
+            monitor(process, PID),
             BH = BShadow#block.indep_hash,
             {noreply, State#{
                              blocks_missing_txs => sets:add_element(BH, BlocksMissingTXs),
@@ -1047,13 +1107,13 @@ apply_block3(B, [PrevB | _] = PrevBlocks, Timestamp, State) ->
                                 PartitionUpperBound) of
         error ->
             ?LOG_WARNING([{event, failed_to_validate_block},
-                          {h, arweave_util:encode(B#block.indep_hash)}]),
+                          {h, arweave_lib_util:encode(B#block.indep_hash)}]),
             gen_server:cast(?MODULE, apply_block),
             {noreply, State};
         {invalid, Reason} ->
             ?LOG_WARNING([{event, received_invalid_block},
                           {validation_error, Reason},
-                          {h, arweave_util:encode(B#block.indep_hash)}]),
+                          {h, arweave_lib_util:encode(B#block.indep_hash)}]),
             ar_events:send(block, {rejected, Reason, B#block.indep_hash, no_peer}),
             BH = B#block.indep_hash,
             ar_block_cache:remove(block_cache, BH),
@@ -1065,14 +1125,15 @@ apply_block3(B, [PrevB | _] = PrevBlocks, Timestamp, State) ->
                 error ->
                     BH = B#block.indep_hash,
                     ?LOG_WARNING([{event, failed_to_validate_wallet_list},
-                                  {h, arweave_util:encode(BH)}]),
+                                  {h, arweave_lib_util:encode(BH)}]),
                     ar_block_cache:remove(block_cache, BH),
                     ignore_rejected_block(B),
                     gen_server:cast(?MODULE, apply_block),
                     {noreply, State};
                 ok ->
                     B2 =
-                        case B#block.height >= ar_fork:height_2_6() of
+                        case B#block.height >=
+                                arweave_lib_constants:height_2_6() of
                             true ->
                                 B#block{
                                   reward_history =
@@ -1082,11 +1143,12 @@ apply_block3(B, [PrevB | _] = PrevBlocks, Timestamp, State) ->
                                 B
                         end,
                     B3 =
-                        case B#block.height >= ar_fork:height_2_7() of
+                        case B#block.height >=
+                                arweave_lib_constants:height_2_7() of
                             true ->
                                 BlockTimeHistory2 = ar_block_time_history:update_history(B, PrevB),
                                 Len2 = ar_block_time_history:history_length()
-                                    + ar_block:get_consensus_window_size(),
+                                    + arweave_lib_constants:get_consensus_window_size(),
                                 BlockTimeHistory3 = lists:sublist(BlockTimeHistory2, Len2),
                                 B2#block{ block_time_history = BlockTimeHistory3 };
                             false ->
@@ -1104,6 +1166,8 @@ request_nonce_limiter_validation(#block{ indep_hash = H } = B, PrevB) ->
     PrevInfo = ar_nonce_limiter:get_or_init_nonce_limiter_info(PrevB),
     ar_nonce_limiter:request_validation(H, Info, PrevInfo).
 
+%% @doc Return the block's transactions, each a local #tx{} or the
+%% identifier of a transaction to fetch, and the identifiers to fetch.
 pick_txs(TXIDs) ->
     Mempool = ar_mempool:get_map(),
     lists:foldr(
@@ -1116,19 +1180,24 @@ pick_txs(TXIDs) ->
                       %% the only reason to find some of these transactions on disk
                       %% is they had been written prior to the call, what means they are
                       %% from an orphaned fork, more than one block behind.
-                      case ar_storage:read_tx(TXID) of
-                          unavailable ->
-                              {Found, [TXID | Missing]};
-                          TX ->
-                              {[TX | Found], Missing}
-                      end;
+                      pick_local_tx(ar_storage:read_tx(TXID), TXID, Found, Missing);
                   _Status ->
-                      {[ar_mempool:get_tx(TXID) | Found], Missing}
+                      pick_local_tx(ar_mempool:get_tx(TXID), TXID, Found, Missing)
               end
       end,
       {[], []},
       TXIDs
      ).
+
+%% @doc Use the local copy of the transaction unless it is missing or its
+%% header comes from the block.
+pick_local_tx(#tx{} = TX, TXID, Found, Missing) ->
+    case ar_tx:takes_header_from_block(TX) of
+        true -> {[TXID | Found], [TXID | Missing]};
+        false -> {[TX | Found], Missing}
+    end;
+pick_local_tx(_NotFound, TXID, Found, Missing) ->
+    {[TXID | Found], [TXID | Missing]}.
 
 may_be_get_double_signing_proof(PrevB, State) ->
     LockedRewards = ar_rewards:get_locked_rewards(PrevB),
@@ -1150,7 +1219,7 @@ may_be_get_double_signing_proof2(Iterator, RootHash, LockedRewards, Height) ->
                        {sig2_size, byte_size(Sig2)},
                        {height, Height}]),
             CheckKeyType =
-                case {byte_size(Pub) == ?ECDSA_PUB_KEY_SIZE, Height >= ar_fork:height_2_9()} of
+                case {byte_size(Pub) == ?ECDSA_PUB_KEY_SIZE, Height >= arweave_lib_constants:height_2_9()} of
                     {true, false} ->
                         false;
                     {true, true} ->
@@ -1212,7 +1281,7 @@ may_be_get_double_signing_proof2(Iterator, RootHash, LockedRewards, Height) ->
     end.
 
 get_chunk_hash(#poa{ chunk = Chunk }, Height) ->
-    case Height >= ar_fork:height_2_7() of
+    case Height >= arweave_lib_constants:height_2_7() of
         false ->
             undefined;
         true ->
@@ -1338,7 +1407,7 @@ evict_confirmed_tx_prefixes(PrunedBlocks) ->
 
 update_block_txs_pairs(B, PrevBlocks, BlockTXPairs) ->
     lists:sublist(update_block_txs_pairs2(B, PrevBlocks, BlockTXPairs),
-                  2 * ar_block:get_max_tx_anchor_depth()).
+                  2 * arweave_lib_constants:get_max_tx_anchor_depth()).
 
 update_block_txs_pairs2(B, [PrevB, PrevPrevB | PrevBlocks], BP) ->
     [block_txs_pair(B) | update_block_txs_pairs2(PrevB, [PrevPrevB | PrevBlocks], BP)];
@@ -1352,115 +1421,120 @@ validate_wallet_list(#block{ indep_hash = H } = B, PrevB) ->
     case ar_account_tree:apply_block(B, PrevB) of
         {error, invalid_denomination} ->
             ?LOG_WARNING([{event, received_invalid_block},
-                          {validation_error, invalid_denomination}, {h, arweave_util:encode(H)}]),
+                          {validation_error, invalid_denomination}, {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected, invalid_denomination, H, no_peer}),
             error;
         {error, mining_address_banned} ->
             ?LOG_WARNING([{event, received_invalid_block},
-                          {validation_error, mining_address_banned}, {h, arweave_util:encode(H)},
-                          {mining_address, arweave_util:encode(B#block.reward_addr)}]),
+                          {validation_error, mining_address_banned}, {h, arweave_lib_util:encode(H)},
+                          {mining_address, arweave_lib_util:encode(B#block.reward_addr)}]),
             ar_events:send(block, {rejected, mining_address_banned, H, no_peer}),
             error;
         {error, invalid_double_signing_proof_same_signature} ->
             ?LOG_WARNING([{event, received_invalid_block},
                           {validation_error, invalid_double_signing_proof_same_signature},
-                          {h, arweave_util:encode(H)}]),
+                          {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected, invalid_double_signing_proof_same_signature, H,
                                    no_peer}),
             error;
         {error, invalid_double_signing_proof_cdiff} ->
             ?LOG_WARNING([{event, received_invalid_block},
                           {validation_error, invalid_double_signing_proof_cdiff},
-                          {h, arweave_util:encode(H)}]),
+                          {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected, invalid_double_signing_proof_cdiff, H, no_peer}),
             error;
         {error, invalid_double_signing_proof_same_address} ->
             ?LOG_WARNING([{event, received_invalid_block},
                           {validation_error, invalid_double_signing_proof_same_address},
-                          {h, arweave_util:encode(H)}]),
+                          {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected, invalid_double_signing_proof_same_address, H,
                                    no_peer}),
             error;
         {error, invalid_double_signing_proof_not_in_reward_history} ->
             ?LOG_WARNING([{event, received_invalid_block},
                           {validation_error, invalid_double_signing_proof_not_in_reward_history},
-                          {h, arweave_util:encode(H)}]),
+                          {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected,
                                    invalid_double_signing_proof_not_in_reward_history, H, no_peer}),
             error;
         {error, invalid_double_signing_proof_already_banned} ->
             ?LOG_WARNING([{event, received_invalid_block},
                           {validation_error, invalid_double_signing_proof_already_banned},
-                          {h, arweave_util:encode(H)}]),
+                          {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected,
                                    invalid_double_signing_proof_already_banned, H, no_peer}),
             error;
         {error, invalid_double_signing_proof_invalid_signature} ->
             ?LOG_WARNING([{event, received_invalid_block},
                           {validation_error, invalid_double_signing_proof_invalid_signature},
-                          {h, arweave_util:encode(H)}]),
+                          {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected,
                                    invalid_double_signing_proof_invalid_signature, H, no_peer}),
             error;
         {error, invalid_account_anchors} ->
             ?LOG_WARNING([{event, received_invalid_block},
-                          {validation_error, invalid_account_anchors}, {h, arweave_util:encode(H)}]),
+                          {validation_error, invalid_account_anchors}, {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected, invalid_account_anchors, H, no_peer}),
             error;
         {error, invalid_reward_pool} ->
             ?LOG_WARNING([{event, received_invalid_block},
-                          {validation_error, invalid_reward_pool}, {h, arweave_util:encode(H)}]),
+                          {validation_error, invalid_reward_pool}, {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected, invalid_reward_pool, H, no_peer}),
             error;
         {error, invalid_miner_reward} ->
             ?LOG_WARNING([{event, received_invalid_block},
-                          {validation_error, invalid_miner_reward}, {h, arweave_util:encode(H)}]),
+                          {validation_error, invalid_miner_reward}, {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected, invalid_miner_reward, H, no_peer}),
             error;
         {error, invalid_debt_supply} ->
             ?LOG_WARNING([{event, received_invalid_block},
-                          {validation_error, invalid_debt_supply}, {h, arweave_util:encode(H)}]),
+                          {validation_error, invalid_debt_supply}, {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected, invalid_debt_supply, H, no_peer}),
             error;
         {error, invalid_kryder_plus_rate_multiplier_latch} ->
             ?LOG_WARNING([{event, received_invalid_block},
                           {validation_error, invalid_kryder_plus_rate_multiplier_latch},
-                          {h, arweave_util:encode(H)}]),
+                          {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected, invalid_kryder_plus_rate_multiplier_latch, H,
                                    no_peer}),
             error;
         {error, invalid_kryder_plus_rate_multiplier} ->
             ?LOG_WARNING([{event, received_invalid_block},
                           {validation_error, invalid_kryder_plus_rate_multiplier},
-                          {h, arweave_util:encode(H)}]),
+                          {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected, invalid_kryder_plus_rate_multiplier, H, no_peer}),
             error;
         {error, invalid_wallet_list} ->
             ?LOG_WARNING([{event, received_invalid_block},
-                          {validation_error, invalid_wallet_list}, {h, arweave_util:encode(H)}]),
+                          {validation_error, invalid_wallet_list}, {h, arweave_lib_util:encode(H)}]),
             ar_events:send(block, {rejected, invalid_wallet_list, H, no_peer}),
             error;
         {ok, _RootHash2} ->
             ok
     end.
 
-get_missing_txs_and_retry(#block{ txs = TXIDs }, _Worker)
+get_missing_txs_and_retry(#block{ txs = TXIDs, indep_hash = H }, Worker)
   when length(TXIDs) > 1000 ->
     ?LOG_WARNING([{event, ar_node_worker_downloaded_txs_count_exceeds_limit}]),
-    ok;
+    gen_server:cast(Worker, {missing_txs_not_found, H});
 get_missing_txs_and_retry(BShadow, Worker) ->
+    %% Ask the peer that supplied the block, if any.
+    Peers =
+        case BShadow#block.source_peer of
+            undefined -> ar_peers:get_peers(current);
+            Peer -> [Peer]
+        end,
     get_missing_txs_and_retry(BShadow#block.indep_hash, BShadow#block.txs,
-                              Worker, ar_peers:get_peers(current), [], 0).
+                              Worker, Peers, [], 0).
 
-get_missing_txs_and_retry(_H, _TXIDs, _Worker, _Peers, _TXs, TotalSize)
+get_missing_txs_and_retry(H, _TXIDs, Worker, _Peers, _TXs, TotalSize)
   when TotalSize > ?BLOCK_TX_DATA_SIZE_LIMIT ->
     ?LOG_WARNING([{event, ar_node_worker_downloaded_txs_exceed_block_size_limit}]),
-    ok;
+    gen_server:cast(Worker, {missing_txs_not_found, H});
 get_missing_txs_and_retry(H, [], Worker, _Peers, TXs, _TotalSize) ->
     gen_server:cast(Worker, {cache_missing_txs, H, lists:reverse(TXs)});
 get_missing_txs_and_retry(H, TXIDs, Worker, Peers, TXs, TotalSize) ->
-    Split = min(5, length(TXIDs)),
-    {Bulk, Rest} = lists:split(Split, TXIDs),
+    {Bulk, Rest} = arweave_lib_util:split_at_most(5, TXIDs),
     Fetch =
         lists:foldl(
           fun   (TX = #tx{ format = 1, data_size = DataSize }, {Acc1, Acc2}) ->
@@ -1473,9 +1547,11 @@ get_missing_txs_and_retry(H, TXIDs, Worker, Peers, TXs, TotalSize) ->
                   failed_to_fetch_tx
           end,
           {TXs, TotalSize},
-          arweave_util:pmap(
-            fun(TXID) ->
-                    ar_http_iface_client:get_tx(Peers, TXID)
+          arweave_lib_util:pmap(
+            fun(#tx{} = TX) ->
+                    TX;
+               (TXID) ->
+                    get_tx_from_peers(Peers, TXID)
             end,
             Bulk
            )
@@ -1483,13 +1559,22 @@ get_missing_txs_and_retry(H, TXIDs, Worker, Peers, TXs, TotalSize) ->
     case Fetch of
         failed_to_fetch_tx ->
             ?LOG_WARNING([{event, ar_node_worker_failed_to_fetch_missing_tx}]),
-            ok;
+            gen_server:cast(Worker, {missing_txs_not_found, H});
         {TXs2, TotalSize2} ->
             get_missing_txs_and_retry(H, Rest, Worker, Peers, TXs2, TotalSize2)
     end.
 
+%% @doc Fetch a transaction pick_txs/1 did not take locally from the peers.
+get_tx_from_peers(Peers, TXID) ->
+    case ar_http_iface_client:get_tx_from_remote_peers(Peers, TXID, true) of
+        {#tx{} = TX, _Peer, _Time, _Size} ->
+            TX;
+        _ ->
+            not_found
+    end.
+
 apply_validated_block(State, B, PrevBlocks, Orphans, RecentBI, BlockTXPairs) ->
-    ?LOG_DEBUG([{event, apply_validated_block}, {block, arweave_util:encode(B#block.indep_hash)}]),
+    ?LOG_DEBUG([{event, apply_validated_block}, {block, arweave_lib_util:encode(B#block.indep_hash)}]),
     case ar_watchdog:is_mined_block(B) of
         true ->
             ar_events:send(block, {new, B, #{ source => miner }});
@@ -1516,7 +1601,8 @@ apply_validated_block2(State, B, PrevBlocks, Orphans, RecentBI, BlockTXPairs) ->
     %% off and then back on this fork.
     ar_block_cache:add(block_cache, B),
     ar_block_cache:mark_tip(block_cache, BH),
-    PrunedBlocks = ar_block_cache:prune(block_cache, ar_block:get_consensus_window_size()),
+    PrunedBlocks = ar_block_cache:prune(block_cache, arweave_lib_constants:get_consensus_window_size()),
+    ar_ecdsa_settled:settle(PrunedBlocks),
     evict_confirmed_tx_prefixes(PrunedBlocks),
     %% We could have missed a few blocks due to networking issues, which would then
     %% be picked by ar_poller and end up waiting for missing transactions to be fetched.
@@ -1549,7 +1635,6 @@ apply_validated_block2(State, B, PrevBlocks, Orphans, RecentBI, BlockTXPairs) ->
             arweave_metrics:histogram_observe(fork_recovery_depth, [], length(PrevBlocks))
     end,
     record_vdf_metrics(B, PrevB),
-    return_orphaned_txs_to_mempool(CurrentH, ForkRootB#block.indep_hash),
     lists:foldl(
       fun (CurrentB, start) ->
               CurrentB;
@@ -1558,20 +1643,17 @@ apply_validated_block2(State, B, PrevBlocks, Orphans, RecentBI, BlockTXPairs) ->
               %% Use a twice bigger depth than the depth requested on join to serve
               %% the wallet trees to the joining nodes.
               ok = ar_account_tree:set_current(
-                     Wallets, CurrentB#block.height, ar_block:get_consensus_window_size() * 2),
+                     Wallets, CurrentB#block.height, arweave_lib_constants:get_consensus_window_size() * 2),
               CurrentB
       end,
       start,
       lists:reverse([B | PrevBlocks])
      ),
     ar_disk_cache:write_block(B),
-    BlockTXs = B#block.txs,
-    ar_mempool:drop_txs(BlockTXs, false, false),
-    gen_server:cast(self(), {filter_mempool, ar_mempool:get_all_txids()}),
     {BlockAnchors, RecentTXMap} = get_block_anchors_and_recent_txs_map(BlockTXPairs),
     Height = B#block.height,
     {Rate, ScheduledRate} =
-        case Height >= ar_fork:height_2_5() of
+        case Height >= arweave_lib_constants:height_2_5() of
             true ->
                 {B#block.usd_to_ar_rate, B#block.scheduled_usd_to_ar_rate};
             false ->
@@ -1580,6 +1662,9 @@ apply_validated_block2(State, B, PrevBlocks, Orphans, RecentBI, BlockTXPairs) ->
     AddedBlocks = tl(lists:reverse([B | [PrevB2 || PrevB2 <- PrevBlocks]])),
     AddedBIElements = [block_index_entry(Blck) || Blck <- AddedBlocks],
     OrphanCount = length(Orphans),
+    %% Record the confirmations before the header sync does, so that the
+    %% transactions are served once they leave the mempool.
+    lists:foreach(fun ar_storage:update_confirmation_index/1, AddedBlocks),
     ar_block_index:update(AddedBIElements, OrphanCount),
     RecentBI2 = lists:sublist(RecentBI, ?BLOCK_INDEX_HEAD_LEN),
     ar_data_sync:add_tip_block(BlockTXPairs, RecentBI2),
@@ -1621,6 +1706,23 @@ apply_validated_block2(State, B, PrevBlocks, Orphans, RecentBI, BlockTXPairs) ->
                             {scheduled_price_per_gib_minute, B#block.scheduled_price_per_gib_minute},
                             {merkle_rebase_support_threshold, get_merkle_rebase_threshold(B)}
                            ]),
+    %% The account tree and the node state both sit at the new tip now.
+    %% ar_mempool:add_tx/2 reads the sender's balance from the account tree
+    %% and the denomination from the current block, so neither may lag here.
+    %% Drop the transactions mined in the new fork, then return the orphaned
+    %% ones except those the new fork mined too: the balance at the new tip
+    %% already reflects every fork transaction, and one left pending or
+    %% returned as an orphan would be counted twice and could get a lower fee
+    %% transaction of the same sender dropped as overspending.
+    ForkBlocks = [B | lists:droplast(PrevBlocks)],
+    ForkTXs = lists:append([ForkB#block.txs || ForkB <- ForkBlocks]),
+    ForkTXIDs = [ar_block_cache:tx_id(TX) || TX <- ForkTXs],
+    ar_mempool:drop_txs(ar_mempool:get_txs(ForkTXIDs), false, false),
+    return_orphaned_txs_to_mempool(CurrentH, ForkRootB#block.indep_hash,
+        sets:from_list(ForkTXIDs)),
+    %% Re-verify the lowest priority transactions first.
+    gen_server:cast(self(),
+            {filter_mempool, lists:reverse(ar_mempool:get_all_txids())}),
     SearchSpaceUpperBound = ar_node:get_partition_upper_bound(B#block.height, RecentBI),
     ar_events:send(node_state, {search_space_upper_bound, SearchSpaceUpperBound}),
     %% IMPORTANT! Always emit new_tip before checkpoint_block! For example,
@@ -1647,15 +1749,15 @@ log_applied_block(B) ->
                 end,
     ?LOG_INFO([
                {event, applied_block},
-               {indep_hash, arweave_util:encode(B#block.indep_hash)},
+               {indep_hash, arweave_lib_util:encode(B#block.indep_hash)},
                {height, B#block.height}, {partition1, Partition1}, {partition2, Partition2},
                {num_chunks, NumChunks}
               ]).
 
 log_tip(B) ->
-    ?LOG_INFO([{event, new_tip_block}, {indep_hash, arweave_util:encode(B#block.indep_hash)},
+    ?LOG_INFO([{event, new_tip_block}, {indep_hash, arweave_lib_util:encode(B#block.indep_hash)},
                {height, B#block.height}, {weave_size, B#block.weave_size},
-               {reward_addr, arweave_util:encode(B#block.reward_addr)}]).
+               {reward_addr, arweave_lib_util:encode(B#block.reward_addr)}]).
 
 maybe_report_n_confirmations(B, BI) ->
     N = 10,
@@ -1669,7 +1771,7 @@ maybe_report_n_confirmations(B, BI) ->
     end.
 
 record_economic_metrics(B, PrevB) ->
-    case B#block.height >= ar_fork:height_2_5() of
+    case B#block.height >= arweave_lib_constants:height_2_5() of
         false ->
             ok;
         true ->
@@ -1684,14 +1786,14 @@ record_economic_metrics2(B, PrevB) ->
     arweave_metrics:gauge_set(endowment_pool, B#block.reward_pool),
     arweave_metrics:gauge_set(kryder_plus_rate_multiplier, B#block.kryder_plus_rate_multiplier),
     Period_200_Years = 200 * 365 * 24 * 60 * 60,
-    case B#block.height >= ar_fork:height_2_6() of
+    case B#block.height >= arweave_lib_constants:height_2_6() of
         true ->
             #block{ reward_history = RewardHistory } = B,
             RewardHistorySize = length(RewardHistory),
-            AverageHashRate = arweave_util:safe_divide(lists:sum([HR
+            AverageHashRate = arweave_lib_util:safe_divide(lists:sum([HR
                     || {_, HR, _, _} <- RewardHistory]), RewardHistorySize),
             arweave_metrics:gauge_set(average_network_hash_rate, AverageHashRate),
-            AverageBlockReward = arweave_util:safe_divide(lists:sum([R
+            AverageBlockReward = arweave_lib_util:safe_divide(lists:sum([R
                     || {_, _, R, _} <- RewardHistory]), RewardHistorySize),
             arweave_metrics:gauge_set(average_block_reward, AverageBlockReward),
             arweave_metrics:gauge_set(price_per_gibibyte_minute, B#block.price_per_gib_minute),
@@ -1710,7 +1812,8 @@ record_economic_metrics2(B, PrevB) ->
                     os:system_time(second), PrevB#block.usd_to_ar_rate, B#block.height),
             arweave_metrics:gauge_set(legacy_price_per_gibibyte_minute, LegacyPricePerGibibyte),
             arweave_metrics:gauge_set(available_supply,
-                    ?TOTAL_SUPPLY - B#block.reward_pool + B#block.debt_supply),
+                    ar_pricing:get_total_supply(B#block.denomination)
+                    - B#block.reward_pool + B#block.debt_supply),
             arweave_metrics:gauge_set(debt_supply, B#block.debt_supply);
         false ->
             ok
@@ -1722,7 +1825,7 @@ record_economic_metrics2(B, PrevB) ->
             ?LOG_ERROR([{event, failed_to_compute_expected_min_decline_rate}]);
         {RateDivisor, RateDividend} ->
             arweave_metrics:gauge_set(expected_minimum_200_years_storage_costs_decline_rate,
-                    arweave_util:safe_divide(RateDivisor, RateDividend))
+                    arweave_lib_util:safe_divide(RateDivisor, RateDividend))
     end,
     case catch ar_pricing:get_expected_min_decline_rate(B#block.timestamp,
             Period_200_Years, B#block.reward_pool, B#block.weave_size, {1, 10},
@@ -1732,11 +1835,11 @@ record_economic_metrics2(B, PrevB) ->
         {RateDivisor2, RateDividend2} ->
             arweave_metrics:gauge_set(
               expected_minimum_200_years_storage_costs_decline_rate_10_usd_ar,
-              arweave_util:safe_divide(RateDivisor2, RateDividend2))
+              arweave_lib_util:safe_divide(RateDivisor2, RateDividend2))
     end.
 
 record_vdf_metrics(#block{ height = Height } = B, PrevB) ->
-    case Height >= ar_fork:height_2_6() of
+    case Height >= arweave_lib_constants:height_2_6() of
         true ->
             StepNumber = ar_block:vdf_step_number(B),
             PrevBStepNumber = ar_block:vdf_step_number(PrevB),
@@ -1745,34 +1848,51 @@ record_vdf_metrics(#block{ height = Height } = B, PrevB) ->
             ok
     end.
 
-%% @doc Ignore the rejected block. A block carrying deprecated format-1
-%% transactions is only refused from the peer that supplied it, and only for a
-%% while, so the other peers can still deliver it.
+%% @doc Ignore the rejected block. Some blocks are only refused from the peer
+%% that supplied them.
 ignore_rejected_block(B) ->
-    BH = B#block.indep_hash,
-    case carries_v1_denomination0_tx(B)
-            andalso B#block.height < ar_fork:height_2_9_6() of
+    case (carries_v1_denomination0_tx(B)
+            andalso B#block.height < arweave_lib_constants:height_2_9_6())
+            orelse lists:any(fun ar_tx:is_ecdsa_tx/1, B#block.txs) of
         true ->
-            ?LOG_DEBUG([{event, rejected_block_with_deprecated_v1_tx},
-                        {block, arweave_util:encode(BH)},
-                        {peer, B#block.source_peer}]),
-            ar_ignore_registry:remove(BH),
-            ID =
-                case B#block.source_peer of
-                    undefined -> BH;
-                    Peer -> {BH, Peer}
-                end,
-            ar_ignore_registry:add_temporary(ID, ?REJECTED_V1_BLOCK_IGNORE_MS);
+            ignore_block_from_peer(B);
         false ->
-            ar_ignore_registry:add(BH)
+            ar_ignore_registry:add(B#block.indep_hash)
+    end.
+
+%% @doc Refuse the block from the peer that supplied it for a while, so that
+%% the other peers can still deliver it.
+ignore_block_from_peer(B) ->
+    BH = B#block.indep_hash,
+    ?LOG_DEBUG([{event, ignore_block_from_peer},
+                {block, arweave_lib_util:encode(BH)},
+                {peer, B#block.source_peer}]),
+    ar_ignore_registry:remove(BH),
+    ID =
+        case B#block.source_peer of
+            undefined -> BH;
+            Peer -> {BH, Peer}
+        end,
+    ar_ignore_registry:add_temporary(ID, ?BLOCK_FROM_PEER_IGNORE_MS).
+
+%% @doc Return true if a recent block of the current chain has the
+%% transaction.
+is_recent_tx(TXID) ->
+    case ets:lookup(node_state, recent_txs_map) of
+        [{_, RecentTXMap}] ->
+            maps:is_key(TXID, RecentTXMap);
+        [] ->
+            false
     end.
 
 carries_v1_denomination0_tx(B) ->
     lists:any(fun ar_tx:is_v1_denomination0_tx/1, B#block.txs).
 
-return_orphaned_txs_to_mempool(H, H) ->
+%% @doc Return the transactions of the orphaned blocks between H (inclusive)
+%% and BaseH (exclusive) to the mempool, except the ones in SkipTXIDs.
+return_orphaned_txs_to_mempool(H, H, _SkipTXIDs) ->
     ok;
-return_orphaned_txs_to_mempool(H, BaseH) ->
+return_orphaned_txs_to_mempool(H, BaseH, SkipTXIDs) ->
     maybe
         #block{ txs = TXs, previous_block = PrevH } ?= ar_block_cache:get(block_cache, H),
         lists:foreach(fun(TX) ->
@@ -1781,31 +1901,26 @@ return_orphaned_txs_to_mempool(H, BaseH) ->
                               %% Add it to the mempool here even though have triggered an event - processes
                               %% do not handle their own events.
                               ar_mempool:add_tx(TX, ready_for_mining)
-                      end, TXs),
-        return_orphaned_txs_to_mempool(PrevH, BaseH)
+                      end,
+                      [TX || TX <- TXs,
+                          not sets:is_element(TX#tx.id, SkipTXIDs)]),
+        return_orphaned_txs_to_mempool(PrevH, BaseH, SkipTXIDs)
     else
         not_found ->
             ?LOG_WARNING([{event, orphaned_block_not_found_in_cache},
-                          {block, arweave_util:encode(H)},
-                          {base_block, arweave_util:encode(BaseH)}]),
+                          {block, arweave_lib_util:encode(H)},
+                          {base_block, arweave_lib_util:encode(BaseH)}]),
             ok
     end.
 
 %% @doc Stop the current mining session and optionally start a new one,
 %% depending on the automine setting.
-maybe_reset_miner(#{ mine_until_height := {height, TargetHeight} } = State) ->
-    case ar_node:get_height() >= TargetHeight of
-        true ->
-            maybe_reset_miner(State#{ mine_until_height => undefined, automine => false });
-        false ->
-            start_mining(State)
-    end;
 maybe_reset_miner(#{ miner_state := MinerState, automine := false } = State) ->
     case MinerState of
         undefined ->
             ok;
         _ ->
-            ?MINING_SERVER:pause()
+            ar_mining_server:pause()
     end,
     State#{ miner_state => undefined };
 maybe_reset_miner(State) ->
@@ -1816,14 +1931,14 @@ start_mining(State) ->
     [{_, MerkleRebaseThreshold}] = ets:lookup(node_state,
                                               merkle_rebase_support_threshold),
     [{_, Height}] = ets:lookup(node_state, height),
-    ?MINING_SERVER:start_mining({DiffPair, MerkleRebaseThreshold, Height}),
+    ar_mining_server:start_mining({DiffPair, MerkleRebaseThreshold, Height}),
     case maps:get(miner_state, State) of
         undefined ->
             State#{ miner_state => running };
         running ->
-            ?MINING_SERVER:set_difficulty(DiffPair),
-            ?MINING_SERVER:set_merkle_rebase_threshold(MerkleRebaseThreshold),
-            ?MINING_SERVER:set_height(Height),
+            ar_mining_server:set_difficulty(DiffPair),
+            ar_mining_server:set_merkle_rebase_threshold(MerkleRebaseThreshold),
+            ar_mining_server:set_height(Height),
             State
     end.
 
@@ -1845,10 +1960,12 @@ get_current_diff(TS) ->
     DiffPair = proplists:get_value(diff_pair, Props),
     LastRetarget = proplists:get_value(last_retarget, Props),
     PrevTS = proplists:get_value(timestamp, Props),
-    ar_retarget:maybe_retarget(Height + 1, DiffPair, TS, LastRetarget, PrevTS).
+    %% Use the timestamp handle_found_solution/4 gives the block.
+    TS2 = max(TS, PrevTS),
+    ar_retarget:maybe_retarget(Height + 1, DiffPair, TS2, LastRetarget, PrevTS).
 
 get_merkle_rebase_threshold(PrevB) ->
-    case PrevB#block.height + 1 == ar_fork:height_2_7() of
+    case PrevB#block.height + 1 == arweave_lib_constants:height_2_7() of
         true ->
             PrevB#block.weave_size;
         _ ->
@@ -1885,16 +2002,18 @@ priority({work_complete, _, _, _, _, _}) ->
     {2, 1};
 priority({cache_missing_txs, _, _}) ->
     {3, 1};
+priority({missing_txs_not_found, _}) ->
+    {3, 1};
 priority(_) ->
     {os:system_time(second), 1}.
 
 read_hash_list_2_0_for_1_0_blocks() ->
-    Fork_2_0 = ar_fork:height_2_0(),
+    Fork_2_0 = arweave_lib_constants:height_2_0(),
     case Fork_2_0 > 0 of
         true ->
             File = filename:join(["genesis_data", "hash_list_1_0"]),
             {ok, Binary} = file:read_file(File),
-            HL = lists:map(fun arweave_util:decode/1, jiffy:decode(Binary)),
+            HL = lists:map(fun arweave_lib_util:decode/1, jiffy:decode(Binary)),
             Fork_2_0 = length(HL),
             HL;
         false ->
@@ -1904,7 +2023,7 @@ read_hash_list_2_0_for_1_0_blocks() ->
 start_from_state([#block{} = GenesisB]) ->
     RewardHistory = GenesisB#block.reward_history,
     BlockTimeHistory = GenesisB#block.block_time_history,
-    BI = [arweave_util:block_index_entry_from_block(GenesisB)],
+    BI = [block_index_entry_from_block(GenesisB)],
     self() ! {join_from_state, 0, BI, [GenesisB#block{
                                          reward_history = RewardHistory,
                                          block_time_history = BlockTimeHistory
@@ -1926,7 +2045,7 @@ start_from_state(BI, Height, CustomDir) ->
             RewardHistoryBI = ar_rewards:interim_reward_history_bi(Height, BI2),
 
             BlockTimeHistoryBI = lists:sublist(BI2,
-                    ar_block_time_history:history_length() + ar_block:get_consensus_window_size()),
+                    ar_block_time_history:history_length() + arweave_lib_constants:get_consensus_window_size()),
             case {ar_storage:read_reward_history(RewardHistoryBI, CustomDir),
                   ar_storage:read_block_time_history(Height2, BlockTimeHistoryBI, CustomDir)} of
                 {not_found, _} ->
@@ -1950,6 +2069,9 @@ start_from_state(BI, Height, CustomDir) ->
                     ok
             end
     end.
+
+block_index_entry_from_block(B) ->
+    {B#block.indep_hash, B#block.weave_size, B#block.tx_root}.
 
 set_poa_caches([]) ->
     [];
@@ -1982,19 +2104,22 @@ compute_poa_cache(#block{ height = 0 }, _PoA, _RecallByte, _Nonce, _Packing) ->
 compute_poa_cache(B, PoA, RecallByte, Nonce, Packing) ->
     PackingDifficulty = B#block.packing_difficulty,
     SubChunkIndex = ar_block:get_sub_chunk_index(PackingDifficulty, Nonce),
-    {BlockStart, BlockEnd, TXRoot} = ar_block_index:get_block_bounds(RecallByte),
-    BlockSize = BlockEnd - BlockStart,
-    ChunkID =
-        case PoA#poa.unpacked_chunk of
-            <<>> ->
-                Args = {BlockStart, RecallByte, TXRoot, BlockSize, PoA, Packing,
-                        SubChunkIndex, not_set},
-                {true, ComputedChunkID} = ar_poa:validate(Args),
-                ComputedChunkID;
-            _ ->
-                ar_tx:generate_chunk_id(PoA#poa.unpacked_chunk)
-        end,
-    {{BlockStart, RecallByte, TXRoot, BlockSize, Packing, SubChunkIndex}, ChunkID}.
+    maybe
+        {BlockStart, BlockEnd, TXRoot} ?=
+            ar_block_index:get_block_bounds(RecallByte),
+        BlockSize = BlockEnd - BlockStart,
+        {ok, ChunkID} ?= ar_poa:get_chunk_id(BlockStart, RecallByte, TXRoot,
+                                            BlockSize, PoA),
+        {{BlockStart, RecallByte, TXRoot, BlockSize, Packing, SubChunkIndex},
+         ChunkID}
+    else
+        Error ->
+            ?LOG_WARNING([{event, failed_to_compute_poa_cache},
+                          {block, arweave_lib_util:encode(B#block.indep_hash)},
+                          {recall_byte, RecallByte},
+                          {reason, io_lib:format("~p", [Error])}]),
+            undefined
+    end.
 
 dump_mempool(TXs, MempoolSize) ->
     SerializedTXs = maps:map(fun(_, {TX, St}) -> {ar_serialize:tx_to_binary(TX), St} end, TXs),
@@ -2028,8 +2153,8 @@ handle_found_solution(Args, PrevB, State, IsRebase) ->
        packing_difficulty = PackingDifficulty,
        replica_format = ReplicaFormat
       } = Solution,
-    ?LOG_INFO([{event, handle_found_solution}, {solution, arweave_util:encode(SolutionH)}]),
-    MerkleRebaseThreshold = ar_block:get_merkle_rebase_support_threshold(),
+    ?LOG_INFO([{event, handle_found_solution}, {solution, arweave_lib_util:encode(SolutionH)}]),
+    MerkleRebaseThreshold = arweave_lib_constants:get_merkle_rebase_support_threshold(),
 
     #block{ indep_hash = PrevH, timestamp = PrevTimestamp,
             wallet_list = WalletList,
@@ -2037,19 +2162,19 @@ handle_found_solution(Args, PrevB, State, IsRebase) ->
             height = PrevHeight } = PrevB,
     Height = PrevHeight + 1,
     Now = os:system_time(second),
-    MaxDeviation = ar_block:get_max_timestamp_deviation(),
-    Timestamp =
-        case Now < PrevTimestamp - MaxDeviation of
-            true ->
-                ?LOG_WARNING([{event, clock_out_of_sync},
-                              {previous_block, arweave_util:encode(PrevH)},
-                              {previous_block_timestamp, PrevTimestamp},
-                              {our_time, Now},
-                              {max_allowed_deviation, MaxDeviation}]),
-                PrevTimestamp - MaxDeviation;
-            false ->
-                Now
-        end,
+    MaxDeviation = arweave_lib_constants:get_max_timestamp_deviation(),
+    case Now < PrevTimestamp - MaxDeviation of
+        true ->
+            ?LOG_WARNING([{event, clock_out_of_sync},
+                          {previous_block, arweave_lib_util:encode(PrevH)},
+                          {previous_block_timestamp, PrevTimestamp},
+                          {our_time, Now},
+                          {max_allowed_deviation, MaxDeviation}]);
+        false ->
+            ok
+    end,
+    %% The block timestamp must not be smaller than the previous one.
+    Timestamp = max(Now, PrevTimestamp),
     IsBanned = ar_node_utils:is_account_banned(MiningAddress,
                                                ar_account_tree:get(WalletList, MiningAddress)),
     %% Check the solution is ahead of the previous solution on the timeline.
@@ -2104,13 +2229,13 @@ handle_found_solution(Args, PrevB, State, IsRebase) ->
                     false ->
                         ar_mining_server:log_prepare_solution_failure(Solution, stale,
                                 vdf_seed_data_does_not_match_current_block, Source, [
-                                    {output, arweave_util:encode(NonceLimiterOutput)},
+                                    {output, arweave_lib_util:encode(NonceLimiterOutput)},
                                     {interval_number, IntervalNumber},
                                     {prev_interval_number, PrevIntervalNumber},
-                                    {nonce_limiter_next_seed, arweave_util:encode(NonceLimiterNextSeed)},
-                                    {nonce_limiter_seed, arweave_util:encode(NonceLimiterSeed)},
-                                    {prev_nonce_limiter_next_seed, arweave_util:encode(PrevNextSeed)},
-                                    {prev_nonce_limiter_seed, arweave_util:encode(PrevSeed)},
+                                    {nonce_limiter_next_seed, arweave_lib_util:encode(NonceLimiterNextSeed)},
+                                    {nonce_limiter_seed, arweave_lib_util:encode(NonceLimiterSeed)},
+                                    {prev_nonce_limiter_next_seed, arweave_lib_util:encode(PrevNextSeed)},
+                                    {prev_nonce_limiter_seed, arweave_lib_util:encode(PrevSeed)},
                                     {nonce_limiter_next_vdf_difficulty, NonceLimiterNextVDFDifficulty},
                                     {prev_nonce_limiter_next_vdf_difficulty, PrevNextVDFDifficulty}
                                 ]),
@@ -2144,8 +2269,8 @@ handle_found_solution(Args, PrevB, State, IsRebase) ->
     RewardKey = case ar_wallet:load_key(MiningAddress) of
                     not_found ->
                         ?LOG_WARNING([{event, mined_block_but_no_mining_key_found}, {node, node()},
-                                      {mining_address, arweave_util:encode(MiningAddress)}]),
-                        ar:console("WARNING. Can't find key ~s~n", [arweave_util:encode(MiningAddress)]),
+                                      {mining_address, arweave_lib_util:encode(MiningAddress)}]),
+                        ar:console("WARNING. Can't find key ~s~n", [arweave_lib_util:encode(MiningAddress)]),
                         not_found;
                     Key ->
                         Key
@@ -2203,7 +2328,7 @@ handle_found_solution(Args, PrevB, State, IsRebase) ->
             {false, Reason6} ->
                 ?LOG_WARNING([{event, ignore_mining_solution},
                               {reason, Reason6},
-                              {solution, arweave_util:encode(SolutionH)}]),
+                              {solution, arweave_lib_util:encode(SolutionH)}]),
                 false;
             true ->
                 ar_nonce_limiter:get_steps(PrevStepNumber, StepNumber, PrevNextSeed,
@@ -2224,7 +2349,7 @@ handle_found_solution(Args, PrevB, State, IsRebase) ->
             {noreply, State};
         not_found ->
             ?LOG_WARNING([{event, did_not_find_steps_for_mined_block},
-                          {seed, arweave_util:encode(PrevNextSeed)}, {prev_step_number, PrevStepNumber},
+                          {seed, arweave_lib_util:encode(PrevNextSeed)}, {prev_step_number, PrevStepNumber},
                           {step_number, StepNumber}]),
             ar_mining_server:log_prepare_solution_failure(Solution, rejected,
                     vdf_steps_not_found, Source, []),
@@ -2317,7 +2442,7 @@ handle_found_solution(Args, PrevB, State, IsRebase) ->
 
             BlockTimeHistory2 = lists:sublist(
                                   ar_block_time_history:update_history(UnsignedB, PrevB),
-                                  ar_block_time_history:history_length() + ar_block:get_consensus_window_size()),
+                                  ar_block_time_history:history_length() + arweave_lib_constants:get_consensus_window_size()),
             UnsignedB2 = UnsignedB#block{
                            block_time_history = BlockTimeHistory2,
                            block_time_history_hash = ar_block_time_history:hash(BlockTimeHistory2)
@@ -2331,8 +2456,8 @@ handle_found_solution(Args, PrevB, State, IsRebase) ->
             H = ar_block:indep_hash2(SignedH, Signature),
             B = UnsignedB2#block{ indep_hash = H, signature = Signature },
             ar_watchdog:mined_block(H, Height, PrevH),
-            ?LOG_INFO([{event, mined_block}, {indep_hash, arweave_util:encode(H)},
-                       {solution, arweave_util:encode(SolutionH)}, {height, Height},
+            ?LOG_INFO([{event, mined_block}, {indep_hash, arweave_lib_util:encode(H)},
+                       {solution, arweave_lib_util:encode(SolutionH)}, {height, Height},
                        {step_number, StepNumber}, {steps, length(Steps)},
                        {txs, length(B#block.txs)},
                        {recall_byte1, B#block.recall_byte},
@@ -2351,17 +2476,17 @@ handle_found_solution(Args, PrevB, State, IsRebase) ->
             ar_mining_server:log_prepare_solution_failure(
               Solution, rejected, bad_vdf, Source, [
                                                     {event, bad_steps},
-                                                    {prev_block, arweave_util:encode(PrevH)},
+                                                    {prev_block, arweave_lib_util:encode(PrevH)},
                                                     {step_number, StepNumber},
                                                     {prev_step_number, PrevStepNumber},
-                                                    {prev_next_seed, arweave_util:encode(PrevNextSeed)},
-                                                    {output, arweave_util:encode(NonceLimiterOutput)}
+                                                    {prev_next_seed, arweave_lib_util:encode(PrevNextSeed)},
+                                                    {output, arweave_lib_util:encode(NonceLimiterOutput)}
                                                    ]),
             {noreply, State}
     end.
 
 assert_key_type(RewardKey, Height) ->
-    case Height >= ar_fork:height_2_9() of
+    case Height >= arweave_lib_constants:height_2_9() of
         false ->
             case RewardKey of
                 {{?RSA_KEY_TYPE, _, _}, {?RSA_KEY_TYPE, Pub}} ->
@@ -2394,7 +2519,7 @@ check_no_double_signing(CDiff, PrevCDiff, MiningAddress, Height) ->
                          PrevCDiff) of
                       true ->
                           ?LOG_WARNING([{event, avoiding_double_signing},
-                                        {block, arweave_util:encode(B#block.indep_hash)},
+                                        {block, arweave_lib_util:encode(B#block.indep_hash)},
                                         {height, B#block.height},
                                         {new_height, Height},
                                         {cdiff, B#block.cumulative_diff},
@@ -2459,9 +2584,9 @@ may_be_report_double_signing(B, State) ->
                     Proof = {Key, Signature1, CDiff1, PrevCDiff1, Preimage1,
                              Signature2, CDiff2, PrevCDiff2, Preimage2},
                     ?LOG_INFO([{event, report_double_signing},
-                               {key, arweave_util:encode(Key)},
-                               {block1, arweave_util:encode(H)},
-                               {block2, arweave_util:encode(CacheB#block.indep_hash)},
+                               {key, arweave_lib_util:encode(Key)},
+                               {block1, arweave_lib_util:encode(H)},
+                               {block2, arweave_lib_util:encode(CacheB#block.indep_hash)},
                                {height1, B#block.height},
                                {height2, CacheB#block.height}]),
                     cache_double_signing_proof(Proof, State);
@@ -2500,14 +2625,45 @@ checker(List) ->
 checker([], Length, Buffer) ->
     {Length, Buffer};
 checker([H|T], Length, Buffer) ->
-    V = maps:get(H, Buffer, 0),
-    checker(T, Length, Buffer#{ H => V+1 }).
+    checker(T, Length, arweave_lib_util:increment_map_value(H, Buffer)).
 
 checker_test_disabled() ->
     ?assertEqual({0, #{}}, checker([])),
     ?assertEqual({3, #{ true => 3 }}, checker([true, true, true])),
     ?assertEqual({3, #{ true => 2, false => 1}}, checker([true, true, false])),
     ?assertEqual({3, #{ true => 1, false => 2}}, checker([true, false, false])).
+
+-ifdef(AR_TEST).
+compute_poa_cache_test_() ->
+    %% Any size below ?DATA_CHUNK_SIZE, so that the chunk gets padded.
+    ChunkSize = 1000,
+    Chunk = crypto:strong_rand_bytes(ChunkSize),
+    ChunkID = ar_tx:generate_chunk_id(Chunk),
+    %% The only chunk of the only transaction of a block starting at offset 0.
+    {DataRoot, DataTree} = ar_merkle:generate_tree([{ChunkID, ChunkSize}]),
+    DataPath = ar_merkle:generate_path(DataRoot, 0, DataTree),
+    {TXRoot, TXTree} = ar_merkle:generate_tree([{DataRoot, ChunkSize}]),
+    TXPath = ar_merkle:generate_path(TXRoot, 0, TXTree),
+    PoA = #poa{ tx_path = TXPath, data_path = DataPath,
+                unpacked_chunk = ar_packing_server:pad_chunk(Chunk) },
+    B = #block{ height = 1, indep_hash = crypto:strong_rand_bytes(48),
+                packing_difficulty = 1 },
+    Packing = {composite, <<"address">>, 1},
+    Nonce = 0,
+    RecallByte = ChunkSize - 1,
+    SubChunkIndex = ar_block:get_sub_chunk_index(1, Nonce),
+    ArgCache = {0, RecallByte, TXRoot, ChunkSize, Packing, SubChunkIndex},
+    ar_test_util:with_mocked(
+        [{ar_block_index, get_block_bounds,
+          fun(_Offset) -> {0, ChunkSize, TXRoot} end}],
+        fun() ->
+            ?assertEqual({ArgCache, ChunkID},
+                         compute_poa_cache(B, PoA, RecallByte, Nonce, Packing)),
+            ?assertEqual(undefined,
+                         compute_poa_cache(B, PoA#poa{ data_path = <<>> },
+                                           RecallByte, Nonce, Packing))
+        end).
+-endif.
 
 clock_sync_ok_test() ->
     %% All valid, or valid strictly outnumbering invalid, is accepted.

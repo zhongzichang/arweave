@@ -9,10 +9,11 @@
         store_block_time_history_part/2, store_block_time_history_part2/1,
         block_count/0, write_full_block/2, read_block/1, read_block/2, read_block/3, write_tx/1,
         read_tx/1, read_tx/2, read_tx_data/1, read_tx_data/2, update_confirmation_index/1, get_tx_confirmation_data/1,
-        is_v1_denomination0_local_tx/1,
+        needs_block_header/1,
         read_wallet_list/1, read_wallet_list/2, fold_wallet_list/4, write_wallet_list/2,
         delete_blacklisted_tx/1, lookup_tx_filename/1, lookup_tx_filename/2, open_databases/0,
         open_start_from_state_databases/1, close_start_from_state_databases/0,
+        get_db_name/2,
         wallet_list_filepath/1, wallet_list_filepath/2, tx_filepath/1, tx_filepath/2,
         tx_data_filepath/1, tx_data_filepath/2, read_tx_file/1,
         read_migrated_v1_tx_file/1, read_migrated_v1_tx_file/2, ensure_directories/1, write_file_atomic/2,
@@ -77,7 +78,7 @@ read_block_index_from_map(Map, Height, End, PrevH, BI) ->
                 {_, _, _, PrevH2} ->
                     ar:console("The stored block index is invalid. Height: ~B, "
                             "stored previous hash: ~s, expected previous hash: ~s.~n",
-                            [Height, arweave_util:encode(PrevH2), arweave_util:encode(PrevH)]),
+                            [Height, arweave_lib_util:encode(PrevH2), arweave_lib_util:encode(PrevH)]),
                     not_found
             end
     end.
@@ -93,16 +94,37 @@ read_reward_history([{H, _WeaveSize, _TXRoot} | BI], CustomDir) ->
         not_found ->
             not_found;
         History ->
-            case ar_kv:get(get_db_name(reward_history_db, CustomDir), H) of
+            case read_history_element(reward_history_db, CustomDir, H) of
                 not_found ->
-                    ?LOG_DEBUG([{event, read_reward_history_not_found},
-                            {reason, missing_block},
-                            {block, arweave_util:encode(H)}]),
                     not_found;
-                {ok, Bin} ->
-                    Element = binary_to_term(Bin, [safe]),
+                Element ->
                     [Element | History]
             end
+    end.
+
+%% @doc Read the history element stored for the block H in the given database.
+%% Return not_found when the element is missing, cannot be read, or cannot be
+%% decoded, so that the caller falls back to fetching the history from peers.
+read_history_element(DB, CustomDir, H) ->
+    case ar_kv:get(get_db_name(DB, CustomDir), H) of
+        not_found ->
+            ?LOG_DEBUG([{event, read_history_element_not_found}, {db, DB},
+                    {block, arweave_lib_util:encode(H)}]),
+            not_found;
+        {ok, Bin} ->
+            try
+                binary_to_term(Bin, [safe])
+            catch Class:Reason ->
+                ?LOG_WARNING([{event, failed_to_decode_history_element},
+                        {db, DB}, {block, arweave_lib_util:encode(H)},
+                        {class, Class}, {reason, io_lib:format("~p", [Reason])}]),
+                not_found
+            end;
+        {error, Reason} ->
+            ?LOG_WARNING([{event, failed_to_read_history_element}, {db, DB},
+                    {block, arweave_lib_util:encode(H)},
+                    {reason, io_lib:format("~p", [Reason])}]),
+            not_found
     end.
 
 %% @doc Return the block time history for the given block index part or not_found.
@@ -112,7 +134,7 @@ read_block_time_history(Height, BI) ->
 read_block_time_history(_Height, [], _CustomDir) ->
     [];
 read_block_time_history(Height, [{H, _WeaveSize, _TXRoot} | BI], CustomDir) ->
-    case Height < ar_fork:height_2_7() of
+    case Height < arweave_lib_constants:height_2_7() of
     true ->
             [];
         false ->
@@ -120,11 +142,10 @@ read_block_time_history(Height, [{H, _WeaveSize, _TXRoot} | BI], CustomDir) ->
                 not_found ->
                     not_found;
                 History ->
-                    case ar_kv:get(get_db_name(block_time_history_db, CustomDir), H) of
+                    case read_history_element(block_time_history_db, CustomDir, H) of
                         not_found ->
                             not_found;
-                        {ok, Bin} ->
-                            Element = binary_to_term(Bin, [safe]),
+                        Element ->
                             [Element | History]
                     end
             end
@@ -132,7 +153,7 @@ read_block_time_history(Height, [{H, _WeaveSize, _TXRoot} | BI], CustomDir) ->
 
 %% @doc Record the entire block index on disk.
 %% Return {error, block_index_no_recent_intersection} if the local state forks away
-%% at more than ar_block:get_consensus_window_size() blocks ago.
+%% at more than arweave_lib_constants:get_consensus_window_size() blocks ago.
 store_block_index(BI) ->
     %% Use a key that is bigger than any << Height:256 >> (<<"a">> > << Height:256 >>)
     %% to retrieve the largest stored Height.
@@ -143,7 +164,7 @@ store_block_index(BI) ->
         {ok, << StoredHeight:256 >>, _V} ->
             %% RootHeight should a historical height shared by both the stored BI and the
             %% new BI
-            RootHeight = max(0, min(StoredHeight, NewHeight) - ar_block:get_consensus_window_size()),
+            RootHeight = max(0, min(StoredHeight, NewHeight) - arweave_lib_constants:get_consensus_window_size()),
             {ok, V} = ar_kv:get(block_index_db, << RootHeight:256 >>),
             {H, WeaveSize, TXRoot} = lists:nth(NewHeight - RootHeight + 1, BI),
         case binary_to_term(V, [safe]) of
@@ -154,8 +175,8 @@ store_block_index(BI) ->
                     ?LOG_ERROR([{event, failed_to_store_block_index},
                             {reason, no_intersection},
                             {height, RootHeight},
-                            {stored_hash, arweave_util:encode(H2)},
-                            {expected_hash, arweave_util:encode(H)}]),
+                            {stored_hash, arweave_lib_util:encode(H2)},
+                            {expected_hash, arweave_lib_util:encode(H)}]),
                     {error, block_index_no_recent_intersection}
             end;
         Error ->
@@ -263,7 +284,7 @@ store_reward_history_part2([{H, El} | History]) ->
         Error ->
             ?LOG_ERROR([{event, failed_to_update_reward_history},
                     {reason, io_lib:format("~p", [Error])},
-                    {block, arweave_util:encode(H)}]),
+                    {block, arweave_lib_util:encode(H)}]),
             {error, not_found}
     end.
 
@@ -283,7 +304,7 @@ store_block_time_history_part2([{H, El} | History]) ->
         Error ->
             ?LOG_ERROR([{event, failed_to_update_block_time_history},
                     {reason, io_lib:format("~p", [Error])},
-                    {block, arweave_util:encode(H)}]),
+                    {block, arweave_lib_util:encode(H)}]),
             {error, not_found}
     end.
 
@@ -350,13 +371,13 @@ put_tx_confirmation_data(B) ->
     ).
 
 
-%% @doc Return true if the locally stored transaction is a deprecated format-1
-%% transaction without a denomination that no block in the current block index
-%% confirmed. The copy the peers' block carries is fetched instead. The block
-%% index is empty while joining, so a joining node fetches every such
-%% transaction from its peers.
-is_v1_denomination0_local_tx(TX) ->
-    case ar_tx:is_v1_denomination0_tx(TX) of
+%% @doc Return true if nodes take the header of the locally stored transaction
+%% from its block (ar_tx:takes_header_from_block/1) and no block in the current
+%% block index confirmed it. The copy the peers' block carries is fetched
+%% instead. The block index is empty while joining, so ar_join checks the
+%% confirmation against the blocks it fetches.
+needs_block_header(TX) ->
+    case ar_tx:takes_header_from_block(TX) of
         false ->
             false;
         true ->
@@ -416,7 +437,7 @@ read_block(BH, CustomDir) ->
                     parse_block_kv_binary(V);
                 {error, Reason} ->
                     ?LOG_WARNING([{event, error_reading_block_from_kv_storage},
-                            {block, arweave_util:encode(BH)},
+                            {block, arweave_lib_util:encode(BH)},
                             {error, io_lib:format("~p", [Reason])}]),
                     unavailable
             end
@@ -445,8 +466,8 @@ read_account(Addr, Key) ->
 
 read_account(Addr, Key, Prefix, CustomDir) ->
     case get_account_tree_value(Key, Prefix, CustomDir) of
-        {ok, << Key:48/binary, _/binary >>, V} ->
-            case binary_to_term(V, [safe]) of
+        {ok, << Key:48/binary, _/binary >>, Node} ->
+            case Node of
                 {K, Val} when K == Addr ->
                     Val;
                 {_, _} ->
@@ -516,7 +537,7 @@ wallet_list_chunk_relative_filepath(Position, RootHash) ->
     binary_to_list(iolist_to_binary([
         ?WALLET_LIST_DIR,
         "/",
-        arweave_util:encode(RootHash),
+        arweave_lib_util:encode(RootHash),
         "-",
         integer_to_binary(Position),
         "-",
@@ -570,7 +591,7 @@ lookup_block_filename(H, CustomDir) ->
             _ ->
                 CustomDir
         end,
-    Name = filename:join([Dir, ?BLOCK_DIR, binary_to_list(arweave_util:encode(H))]),
+    Name = filename:join([Dir, ?BLOCK_DIR, binary_to_list(arweave_lib_util:encode(H))]),
     NameJSON = iolist_to_binary([Name, ".json"]),
     case is_file(NameJSON) of
         true ->
@@ -719,7 +740,7 @@ write_tx(#tx{ format = Format, id = TXID } = TX) ->
                     case {DataSize == TX#tx.data_size, Format} of
                         {false, 2} ->
                             ?LOG_ERROR([{event, failed_to_store_tx_data},
-                                    {reason, size_mismatch}, {tx, arweave_util:encode(TX#tx.id)}]),
+                                    {reason, size_mismatch}, {tx, arweave_lib_util:encode(TX#tx.id)}]),
                             ok;
                         {true, 1} ->
                             case write_tx_data(no_expected_data_root, TX#tx.data, TXID) of
@@ -727,7 +748,7 @@ write_tx(#tx{ format = Format, id = TXID } = TX) ->
                                     ok;
                                 {error, Reason} ->
                                     ?LOG_WARNING([{event, failed_to_store_tx_data},
-                                            {reason, Reason}, {tx, arweave_util:encode(TX#tx.id)}]),
+                                            {reason, Reason}, {tx, arweave_lib_util:encode(TX#tx.id)}]),
                                     %% We have stored the data in the tx_db table
                                     %% so we return ok here.
                                     ok
@@ -746,7 +767,7 @@ write_tx(#tx{ format = Format, id = TXID } = TX) ->
                                             %% the attached data.
                                             ?LOG_WARNING([{event, failed_to_store_tx_data},
                                                     {reason, Reason},
-                                                    {tx, arweave_util:encode(TX#tx.id)}]),
+                                                    {tx, arweave_lib_util:encode(TX#tx.id)}]),
                                             ok
                                     end
                             end
@@ -805,7 +826,7 @@ write_tx_data(DataRoot, DataTree, Data, SizeTaggedChunks, TXID) ->
                         Acc;
                     {error, Reason} ->
                         ?LOG_WARNING([{event, failed_to_write_tx_chunk},
-                                {tx, arweave_util:encode(TXID)},
+                                {tx, arweave_lib_util:encode(TXID)},
                                 {reason, io_lib:format("~p", [Reason])}]),
                         [Reason | Acc]
                 end
@@ -856,7 +877,7 @@ read_tx2(ID, CustomDir) ->
                             TX2#tx{ data = Data };
                         Error ->
                             ?LOG_WARNING([{event, error_reading_tx_from_kv_storage},
-                                    {tx, arweave_util:encode(ID)},
+                                    {tx, arweave_lib_util:encode(ID)},
                                     {error, io_lib:format("~p", [Error])}]),
                             unavailable
                     end;
@@ -974,7 +995,7 @@ read_tx_data(TX) ->
 read_tx_data(TX, CustomDir) ->
     case read_file_raw(tx_data_filepath(TX, CustomDir)) of
         {ok, Data} ->
-            {ok, arweave_util:decode(Data)};
+            {ok, arweave_lib_util:decode(Data)};
         Error ->
             Error
     end.
@@ -1007,8 +1028,9 @@ fold_wallet_list(WalletListHash, Fun, Acc, CustomDir) when is_binary(WalletListH
     fold_wallet_list(get_account_tree_value(Key, <<>>, CustomDir), Fun, Acc, [],
             WalletListHash, Key, CustomDir).
 
-fold_wallet_list({ok, << K:48/binary, _/binary >>, Bin}, Fun, Acc, Keys, RootHash, K, CustomDir) ->
-    case binary_to_term(Bin, [safe]) of
+fold_wallet_list({ok, << K:48/binary, _/binary >>, Node}, Fun, Acc, Keys,
+        RootHash, K, CustomDir) ->
+    case Node of
         {Key, Value} ->
             Acc2 = Fun(Key, Value, Acc),
             case Keys of
@@ -1076,7 +1098,7 @@ fold_wallet_list_chunks(RootHash, Position, Fun, Acc, CustomDir) ->
             "/",
             ?WALLET_LIST_DIR,
             "/",
-            arweave_util:encode(RootHash),
+            arweave_lib_util:encode(RootHash),
             "-",
             integer_to_binary(Position),
             "-",
@@ -1202,7 +1224,10 @@ open_databases() ->
         name => block_index_db}),
     ok = ar_kv:open(#{
         path => filename:join([DataDir, ?ROCKS_DB_DIR, "account_tree_db"]),
-        name => account_tree_db}).
+        name => account_tree_db}),
+    ok = ar_kv:open(#{
+        path => filename:join([DataDir, ?ROCKS_DB_DIR, "ecdsa_settled_2_db"]),
+        name => ecdsa_settled_2_db}).
 
 open_start_from_state_databases(CustomDir) ->
     LogDir = arweave_config:get([log_dir]),
@@ -1305,7 +1330,7 @@ write_block(B) ->
     case arweave_config:get([features, disk_logging]) of
         true ->
             ?LOG_INFO([{event, writing_block_to_disk},
-                    {block, arweave_util:encode(B#block.indep_hash)}]);
+                    {block, arweave_lib_util:encode(B#block.indep_hash)}]);
         _ ->
             do_nothing
     end,
@@ -1377,6 +1402,8 @@ ensure_directories(DataDir) ->
     filelib:ensure_dir(filename:join(DataDir, ?HASH_LIST_DIR) ++ "/"),
     filelib:ensure_dir(filename:join([DataDir, ?TX_DIR, "migrated_v1"]) ++ "/").
 
+%% @doc Return the name the node database DBName is opened under when it is
+%% read from the node's own storage (not_set) or a start_from_state directory.
 get_db_name(DBName, not_set) ->
     DBName;
 get_db_name(DBName, _CustomDir) ->
@@ -1399,16 +1426,16 @@ tx_data_filepath(ID, CustomDir) ->
 tx_filename(TX) when is_record(TX, tx) ->
     tx_filename(TX#tx.id);
 tx_filename(TXID) when is_binary(TXID) ->
-    iolist_to_binary([arweave_util:encode(TXID), ".json"]).
+    iolist_to_binary([arweave_lib_util:encode(TXID), ".json"]).
 
 tx_data_filename(TXID) ->
-    iolist_to_binary([arweave_util:encode(TXID), "_data.json"]).
+    iolist_to_binary([arweave_lib_util:encode(TXID), "_data.json"]).
 
 wallet_list_filepath(Hash) ->
     wallet_list_filepath(Hash, not_set).
 
 wallet_list_filepath(Hash, CustomDir) when is_binary(Hash) ->
-    filepath([?WALLET_LIST_DIR, iolist_to_binary([arweave_util:encode(Hash), ".json"])], CustomDir).
+    filepath([?WALLET_LIST_DIR, iolist_to_binary([arweave_lib_util:encode(Hash), ".json"])], CustomDir).
 
 write_file_atomic(Filename, Data) ->
     SwapFilename = Filename ++ ".swp",
@@ -1477,7 +1504,7 @@ delete_term(Name) ->
 
 store_account_tree_update(Height, RootHash, Map) ->
     ?LOG_INFO([{event, storing_account_tree_update}, {updated_key_count, map_size(Map)},
-            {height, Height}, {root_hash, arweave_util:encode(RootHash)}]),
+            {height, Height}, {root_hash, arweave_lib_util:encode(RootHash)}]),
     maps:map(
         fun({H, Prefix} = Key, Value) ->
             Prefix2 = case Prefix of root -> <<>>; _ -> Prefix end,
@@ -1492,11 +1519,15 @@ store_account_tree_update(Height, RootHash, Map) ->
                     %% be persisted yet, so attempt the (idempotent, content-addressed)
                     %% put rather than silently dropping it.
                     ?LOG_WARNING([{event, failed_to_read_account_tree_key},
-                            {key_hash, arweave_util:encode(element(1, Key))},
-                            {key_prefix, case element(2, Key) of root -> root;
-                                    Prefix -> arweave_util:encode(Prefix) end},
+                            {key_hash,
+                                arweave_lib_util:encode(element(1, Key))},
+                            {key_prefix,
+                                case element(2, Key) of
+                                    root -> root;
+                                    Prefix -> arweave_lib_util:encode(Prefix)
+                                end},
                             {height, Height},
-                            {root_hash, arweave_util:encode(RootHash)},
+                            {root_hash, arweave_lib_util:encode(RootHash)},
                             {reason, io_lib:format("~p", [Reason])}]),
                     put_account_tree_key(DBKey, Value, Key, Height, RootHash)
             end
@@ -1521,11 +1552,11 @@ put_account_tree_key(DBKey, Value, Key, Height, RootHash, RetriesLeft) ->
                                          RetriesLeft - 1);
                 false ->
                     ?LOG_ERROR([{event, failed_to_store_account_tree_key},
-                                {key_hash, arweave_util:encode(element(1, Key))},
+                                {key_hash, arweave_lib_util:encode(element(1, Key))},
                                 {key_prefix, case element(2, Key) of root -> root;
-                                                 Prefix -> arweave_util:encode(Prefix) end},
+                                                 Prefix -> arweave_lib_util:encode(Prefix) end},
                                 {height, Height},
-                                {root_hash, arweave_util:encode(RootHash)},
+                                {root_hash, arweave_lib_util:encode(RootHash)},
                                 {reason, io_lib:format("~p", [Reason])}])
             end
     end.
@@ -1566,16 +1597,61 @@ is_disk_full_error(Reason) ->
     Text = lists:flatten(io_lib:format("~p", [Reason])),
     string:find(Text, "No space left on device") =/= nomatch.
 
-%% @doc Ignore the prefix when querying a key since the prefix might depend on the order of
-%% insertions and is only used to optimize certain lookups.
+%% @doc Return {ok, DBKey, Value} with the decoded account tree node stored
+%% under the given key, or none. Ignore the prefix when querying a key since
+%% it might depend on the order of insertions and only optimizes lookups.
 get_account_tree_value(Key, Prefix, CustomDir) ->
-    ar_kv:get_prev(get_db_name(account_tree_db, CustomDir), << Key/binary, Prefix/binary >>).
-    % does not work:
-    %ar_kv:get_next(account_tree_db, << Key/binary, Prefix/binary >>).
-    % works:
-    %<< N:(48 * 8) >> = Key,
-    %Key2 = << (N + 1):(48 * 8) >>,
-    %ar_kv:get_prev(account_tree_db, Key2).
+    DB = get_db_name(account_tree_db, CustomDir),
+    case ar_kv:get_prev(DB, << Key/binary, Prefix/binary >>) of
+        {ok, << Key:48/binary, _/binary >> = DBKey, Bin} ->
+            Value = binary_to_term(Bin, [safe]),
+            case is_single_child_node(Value) of
+                true ->
+                    %% A node with no value and a single child is stored
+                    %% under its child's hash and only points at the child.
+                    get_account_tree_value(DB, Key);
+                false ->
+                    {ok, DBKey, Value}
+            end;
+        {ok, _DBKey, _Bin} ->
+            none;
+        Reply ->
+            Reply
+    end.
+
+%% @doc Return true if the stored account tree value is a node with no value
+%% and a single child. A leaf is stored as {Key, Value} and other nodes as a
+%% list of child hashes, where a node with a value lists the value's hash
+%% first, so only this node is a list of one. It is stored under its child's
+%% hash, next to the child's own entry.
+is_single_child_node([_]) ->
+    true;
+is_single_child_node(_) ->
+    false.
+
+%% @doc Return {ok, DBKey, Value} for the first entry stored under the given
+%% key, with any prefix, that is not a single-child node, or none. Unlike
+%% get_account_tree_value/3, read every entry under the key instead of seeking
+%% one by the prefix hint.
+get_account_tree_value(DB, Key) ->
+    KeySize = byte_size(Key),
+    End = << (binary:decode_unsigned(Key) + 1):(KeySize * 8) >>,
+    case ar_kv:get_range(DB, Key, End) of
+        {ok, Map} ->
+            Nodes = [{DBKey, Value}
+                    || {DBKey, Bin} <- lists:sort(maps:to_list(Map)),
+                    binary:longest_common_prefix([DBKey, Key]) == KeySize,
+                    Value <- [binary_to_term(Bin, [safe])],
+                    not is_single_child_node(Value)],
+            case Nodes of
+                [{DBKey, Value} | _] ->
+                    {ok, DBKey, Value};
+                [] ->
+                    none
+            end;
+        Error ->
+            Error
+    end.
 
 %%%===================================================================
 %%% Tests
@@ -1971,14 +2047,12 @@ test_update_block_index() ->
     ], read_block_index()).
 
 update_block_index_kv_read_error_test() ->
-    meck:new(ar_kv, [passthrough]),
-    meck:expect(ar_kv, delete_range, fun(_, _, _) -> ok end),
-    meck:expect(ar_kv, get, fun(block_index_db, _) -> {error, simulated_io_error} end),
-    try
+    ar_test_util:run_with_mocked([
+        {ar_kv, delete_range, fun(_, _, _) -> ok end},
+        {ar_kv, get, fun(block_index_db, _) -> {error, simulated_io_error} end}
+    ], fun() ->
         ?assertEqual({error, simulated_io_error}, update_block_index2(1, 0, []))
-    after
-        meck:unload(ar_kv)
-    end.
+    end).
 
 %% @doc read_file_raw/1 must close the descriptor on every branch, including the
 %% eof branch taken for an empty file. We capture the exact handle opened and
@@ -1987,18 +2061,19 @@ read_file_raw_closes_fd_on_eof_test() ->
     Filename = "ar_storage_fd_leak_test_"
         ++ integer_to_list(erlang:phash2(erlang:make_ref())) ++ ".tmp",
     ok = file:write_file(Filename, <<>>),
-    meck:new(file, [unstick, passthrough]),
-    meck:expect(file, open, fun(F, Modes) ->
-            R = meck:passthrough([F, Modes]),
-            case R of {ok, Fd} -> put(test_fd, Fd); _ -> ok end,
-            R
-        end),
     try
-        ?assertEqual(eof, read_file_raw(Filename)),
-        Fd = get(test_fd),
-        ?assertNotEqual(undefined, Fd),
-        ?assert(meck:called(file, close, [Fd]))
+        ar_test_util:run_with_mocked([
+            {file, open, fun(F, Modes) ->
+                R = meck:passthrough([F, Modes]),
+                case R of {ok, Fd} -> put(test_fd, Fd); _ -> ok end,
+                R
+            end}
+        ], fun() ->
+            ?assertEqual(eof, read_file_raw(Filename)),
+            Fd = get(test_fd),
+            ?assertNotEqual(undefined, Fd),
+            ?assert(meck:called(file, close, [Fd]))
+        end, [unstick, passthrough])
     after
-        meck:unload(file),
         file:delete(Filename)
     end.

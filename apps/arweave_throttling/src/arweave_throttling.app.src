@@ -2,13 +2,14 @@
  [
   {id, "arweave_throttling"},
   {description, "Arweave client-side request throttling"},
-  {vsn, "2.9.7-alpha1"},
+  {vsn, "2.9.8"},
   {mod, {arweave_throttling, []}},
   {env, []},
   {applications, [
                   kernel,
                   stdlib,
                   sasl,
+                  arweave_config,
                   prometheus,
                   prometheus_cowboy,
                   prometheus_process_collector,
