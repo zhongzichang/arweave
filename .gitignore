@@ -2,6 +2,7 @@
 *.log
 *.dat
 .vscode
+.envrc
 *.out
 *.code-workspace
 .arweave.plt
@@ -15,6 +16,7 @@ lib
 /result
 .rebar3
 apps/arweave/c_src/**/*.o
+apps/arweave/c_src/**/*.d
 apps/arweave/c_src/tests/tests
 data_test_*
 erl_crash.dump
@@ -32,6 +34,17 @@ metrics_*
 release/output
 .DS_Store
 .tmp
+tmp
 node_modules
 screenlog.0
 _*
+*.swp
+*~
+!**/_*.json
+.venv
+
+# Claude Code: ignore per-user / runtime state, but allow shared team
+# config (.claude/settings.json, .claude/commands/, .claude/agents/,
+# .claude/hooks/) to be committed.
+.claude/settings.local.json
+.claude/scheduled_tasks.lock

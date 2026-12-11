@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Workspace manager entry point. Keep bin/ws and existing aliases working.
+set -euo pipefail
+exec python3 "$(dirname "${BASH_SOURCE[0]}")/ws.py" "$@"

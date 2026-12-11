@@ -1,0 +1,27 @@
+{application, arweave_limiter,
+ [
+  {id, "arweave_limiter"},
+  {description, "Arweave Rate Limiter"},
+  {vsn, "2.9.8"},
+  {mod, {arweave_limiter, []}},
+  {env, []},
+  {applications, [
+                  kernel,
+                  stdlib,
+                  sasl,
+                  arweave_config,
+                  prometheus,
+                  prometheus_cowboy,
+                  prometheus_process_collector,
+                  prometheus_httpd,
+                  runtime_tools
+                 ]},
+  {modules, [
+             arweave_limiter,
+             arweave_limiter_group,
+             arweave_limiter_sup
+            ]},
+  {registered, [
+                arweave_limiter_sup
+               ]}
+ ]}.
