@@ -2838,7 +2838,11 @@ handle_post_partial_solution_pool_server(Req, Pid) ->
                 {ok, Decoded} ->
                     try ar_serialize:json_map_to_solution(Decoded) of
                         #mining_solution{} = Solution ->
+                            StartTime = erlang:monotonic_time(millisecond),
+                            log_pool_solution_received(Solution),
                             Response = ar_pool:process_partial_solution(Solution),
+                            log_pool_solution_processed(Solution, Response,
+                                    erlang:monotonic_time(millisecond) - StartTime),
                             JSON = ar_serialize:partial_solution_response_to_json_struct(
                                      Response),
                             {200, #{}, ar_serialize:jsonify(JSON), Req2}
@@ -2852,6 +2856,51 @@ handle_post_partial_solution_pool_server(Req, Pid) ->
         {error, timeout} ->
             {500, #{}, <<"Handler timeout">>, Req}
     end.
+
+%% @doc Record how far a pool worker's solution lags the VDF chain when it
+%% arrives. `age_steps' measures the solution's age in VDF time; a large
+%% value means the worker or the job feed handed out an outdated step.
+log_pool_solution_received(#mining_solution{ solution_hash = SolutionH,
+        step_number = SolutionStep }) ->
+    TipStep = tip_step(),
+    LocalStep = current_nonce_limiter_step(),
+    ?LOG_INFO([{event, pool_solution_received},
+        {solution, arweave_lib_util:safe_encode(SolutionH)},
+        {solution_step, SolutionStep},
+        {tip_step, TipStep},
+        {tip_lag_steps, step_gap(TipStep, SolutionStep)},
+        {nonce_limiter_step, LocalStep},
+        {age_steps, step_gap(LocalStep, SolutionStep)}]).
+
+%% @doc Record how long the pool took to reach a verdict and what it was.
+log_pool_solution_processed(#mining_solution{ solution_hash = SolutionH },
+        #partial_solution_response{ status = Status }, ProcessingMs) ->
+    ?LOG_INFO([{event, pool_solution_processed},
+        {solution, arweave_lib_util:safe_encode(SolutionH)},
+        {status, Status},
+        {processing_ms, ProcessingMs}]).
+
+tip_step() ->
+    try ets:lookup(node_state, nonce_limiter_info) of
+        [{_, #nonce_limiter_info{ global_step_number = StepNumber }}] ->
+            StepNumber;
+        _ ->
+            undefined
+    catch
+        _:_ ->
+            undefined
+    end.
+
+current_nonce_limiter_step() ->
+    try ar_nonce_limiter:get_current_step_number() of
+        StepNumber -> StepNumber
+    catch
+        _:_ -> undefined
+    end.
+
+step_gap(undefined, _Step) -> undefined;
+step_gap(_Step, undefined) -> undefined;
+step_gap(Step1, Step2) -> Step1 - Step2.
 
 handle_post_partial_solution_cm_exit_peer_pool_client(Req, Pid) ->
     case read_complete_body(Req, Pid) of
