@@ -2838,8 +2838,11 @@ handle_post_partial_solution_pool_server(Req, Pid) ->
                 {ok, Decoded} ->
                     try ar_serialize:json_map_to_solution(Decoded) of
                         #mining_solution{} = Solution ->
+                            {TCPPeerIP, _} = cowboy_req:peer(Req2),
+                            Peer = ar_http_util:arweave_peer(Req2),
                             StartTime = erlang:monotonic_time(millisecond),
-                            log_pool_solution_received(Solution),
+                            log_pool_solution_received(Solution, Peer,
+                                    TCPPeerIP),
                             Response = ar_pool:process_partial_solution(Solution),
                             log_pool_solution_processed(Solution, Response,
                                     erlang:monotonic_time(millisecond) - StartTime),
@@ -2860,12 +2863,17 @@ handle_post_partial_solution_pool_server(Req, Pid) ->
 %% @doc Record how far a pool worker's solution lags the VDF chain when it
 %% arrives. `age_steps' measures the solution's age in VDF time; a large
 %% value means the worker or the job feed handed out an outdated step.
+%% `tcp_peer_ip' is the direct connection peer: 127.0.0.1 means the request
+%% came through the local nginx relay, anything else went straight to the
+%% node.
 log_pool_solution_received(#mining_solution{ solution_hash = SolutionH,
-        step_number = SolutionStep }) ->
+        step_number = SolutionStep }, Peer, TCPPeerIP) ->
     TipStep = tip_step(),
     LocalStep = current_nonce_limiter_step(),
     ?LOG_INFO([{event, pool_solution_received},
         {solution, arweave_lib_util:safe_encode(SolutionH)},
+        {peer, Peer},
+        {tcp_peer_ip, TCPPeerIP},
         {solution_step, SolutionStep},
         {tip_step, TipStep},
         {tip_lag_steps, step_gap(TipStep, SolutionStep)},
