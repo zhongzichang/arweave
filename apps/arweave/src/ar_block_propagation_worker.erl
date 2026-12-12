@@ -94,6 +94,12 @@ handle_info({gun_down, _PID, http, closed, _, _}, State) ->
 handle_info({gun_error, _ConnPid, _StreamRef, {badstate, _Reason}}, State) ->
     {noreply, State};
 
+%% The HTTP/2 attempt was refused before the request started (e.g. the
+%% peer never sent its connection preface). ar_http already retried over
+%% HTTP/1.1, so there is nothing left to handle here.
+handle_info({gun_error, _ConnPid, _StreamRef, {closed, _Reason}}, State) ->
+    {noreply, State};
+
 %% The peer replied before reading the whole request body (e.g. 208 for
 %% something it already has) and reset the stream; gun reports the reset
 %% after the reply was already returned.
