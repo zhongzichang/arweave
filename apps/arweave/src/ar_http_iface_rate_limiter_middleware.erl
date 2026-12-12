@@ -69,22 +69,21 @@ reject(Req, Headers, _Reason, _Data) ->
 
 -ifdef(AR_TEST).
 get_peer_key(Req) ->
-    {{A, B, C, D}, _Port} = cowboy_req:peer(Req),
+    PeerIP = ar_http_util:client_ip(Req),
     case cowboy_req:header(<<"x-p2p-port">>, Req) of
         undefined ->
-            {A, B, C, D};
+            PeerIP;
         PortBin ->
             case catch binary_to_integer(PortBin) of
                 Port when is_integer(Port) ->
-                    {A, B, C, D, Port};
+                    erlang:append_element(PeerIP, Port);
                 _ ->
-                    {A, B, C, D}
+                    PeerIP
             end
     end.
 -else.
 get_peer_key(Req) ->
-    {{A, B, C, D}, _Port} = cowboy_req:peer(Req),
-    {A, B, C, D}.
+    ar_http_util:client_ip(Req).
 -endif.
 
 path_to_limiter_ref([<<"chunk">> | _]) -> chunk;

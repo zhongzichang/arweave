@@ -10,7 +10,7 @@
 %% are re-enabled).
 
 
--export([get_tx_content_type/1, arweave_peer/1]).
+-export([get_tx_content_type/1, arweave_peer/1, client_ip/1]).
 
 -include_lib("arweave/include/ar.hrl").
 -include_lib("eunit/include/eunit.hrl").
@@ -65,18 +65,24 @@ parse_peer_port(Binary) when is_binary(Binary) ->
 parse_peer_port(_) ->
     ?DEFAULT_HTTP_IFACE_PORT.
 
+%% @doc Return the effective client IP of the request's connection.
+client_ip(Req) ->
+    {PeerIP, _PeerPort} = cowboy_req:peer(Req),
+    client_ip(Req, PeerIP).
+
 %% @doc Return the client address, honouring `x-forwarded-for' and the
 %% PROXY protocol header when the connection comes through a proxy
 %% listed in peers.proxy.
 client_ip(Req, PeerIP) ->
+    case is_trusted_proxy(PeerIP) of
+        true -> client_ip_from_proxy(Req, PeerIP);
+        false -> PeerIP
+    end.
+
+client_ip_from_proxy(Req, PeerIP) ->
     case forwarded_ip(Req) of
-        undefined ->
-            case is_trusted_proxy(PeerIP) of
-                true -> proxy_header_ip(Req, PeerIP);
-                false -> PeerIP
-            end;
-        ForwardedIP ->
-            ForwardedIP
+        undefined -> proxy_header_ip(Req, PeerIP);
+        ForwardedIP -> ForwardedIP
     end.
 
 forwarded_ip(Req) ->
@@ -93,8 +99,7 @@ forwarded_ip(Req) ->
     end.
 
 is_trusted_proxy(PeerIP) ->
-    arweave_config:get([network, server, http, proxy_header]) andalso
-        lists:member(PeerIP, proxy_peer_ips()).
+    lists:member(PeerIP, proxy_peer_ips()).
 
 proxy_peer_ips() ->
     [IP || Peer <- arweave_config:get([peers, proxy]),
