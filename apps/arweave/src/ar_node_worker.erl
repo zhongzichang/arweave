@@ -167,7 +167,23 @@ init([]) ->
             RootHash0 = ar_storage:write_wallet_list(0, B0#block.account_tree),
             start_from_state([B0]);
         _ ->
-            ok
+            %% auto_join is off. A pool client mines from pool jobs alone
+            %% and never builds chain state, so the task queue — gated on
+            %% is_joined — would never run start_mining and the mining
+            %% server would stay paused forever, dropping every solution
+            %% cast. Unblock it directly instead. The synthetic arguments
+            %% are only consulted for candidates without a pool partial
+            %% difficulty; a pool client has none, and the easiest
+            %% possible full-difficulty pair keeps full solutions and
+            %% block building out of the picture.
+            case ar_pool:is_client() andalso MiningEnabled of
+                true ->
+                    ar_mining_server:start_mining(
+                        {{?MAX_DIFF, ?MAX_DIFF}, 0,
+                         arweave_lib_constants:height_2_9()});
+                false ->
+                    ok
+            end
     end,
     %% Add pending transactions from the persisted mempool to the propagation queue.
     gb_sets:filter(

@@ -4,7 +4,8 @@
 -behaviour(gen_server).
 
 -export([get_store_id_to_device_map/0, is_ready/0, acquire_lock/3, release_lock/2,
-         set_device_lock_metric/3, set_entropy_workers/1, set_disable_device_limit/1]).
+         set_device_lock_metric/3, set_entropy_workers/1, set_disable_device_limit/1,
+         can_initialize/0]).
 
 -export([start_link/0, init/1, handle_call/3, handle_info/2, handle_cast/2, terminate/2]).
 
@@ -52,6 +53,12 @@ is_ready() ->
         State ->
             State#state.initialized
     end.
+
+%% @doc Whether the store-to-device map may be built. It is derived from
+%% configuration and the filesystem only, so a pool client, which never
+%% joins the network, can initialize it without chain state.
+can_initialize() ->
+    ar_node:is_joined() orelse ar_pool:is_client().
 
 %% @doc Helper function to wrap common logic around acquiring a device lock.
 -spec acquire_lock(device_mode(), string(), atom()) -> atom().
@@ -146,7 +153,7 @@ handle_call(Request, _From, State) ->
     {reply, ok, State}.
 
 handle_cast(initialize_state, State) ->
-    State2 = case ar_node:is_joined() of
+    State2 = case can_initialize() of
                  false ->
                      ar_util:cast_after(?NODE_JOIN_RETRY_DELAY_MS, self(), initialize_state),
                      State;
