@@ -59,7 +59,15 @@ specs() ->
             short_description =>
                 <<"The directory for logs.">>,
             long_description =>
-                <<"The RocksDB logs are written to logs/rocksdb/.">>
+                <<"The RocksDB logs are written to logs/rocksdb/.">>,
+            %% The logger file handlers read [logging, path], not this
+            %% option; keep it in step so one log_dir setting still
+            %% moves every log, as it did before the config split.
+            handle_set => fun(_K, Dir, _S, _A) ->
+                _ = arweave_config_options_registry:set_local(
+                    [logging, path], Dir),
+                {store, Dir}
+            end
         },
         #{
             enabled => true,

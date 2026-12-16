@@ -67,6 +67,8 @@ load(_Config) ->
         [network, server, http, max_connections] => 1234
     }),
     "/tmp/test_logs" = arweave_config:get([log_dir]),
+    %% log_dir mirrors into the option the logger file handlers read.
+    "/tmp/test_logs" = arweave_config:get([logging, path]),
     1234 = arweave_config:get(
         [network, server, http, max_connections]),
 
