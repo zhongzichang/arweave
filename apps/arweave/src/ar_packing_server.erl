@@ -485,17 +485,56 @@ unpack_replica_2_9_sub_chunks(_RewardAddr, _AbsoluteEndOffset, _SubChunkStartOff
     {ok, iolist_to_binary(lists:reverse(UnpackedSubChunks))};
 unpack_replica_2_9_sub_chunks(RewardAddr, AbsoluteEndOffset, SubChunkStartOffset,
                               [SubChunk | SubChunks], UnpackedSubChunks) ->
-    Slice = arweave_entropy:generate_slice(RewardAddr, AbsoluteEndOffset, SubChunkStartOffset),
-    UnpackedSubChunk = prometheus_histogram:observe_duration(
-        packing_duration_milliseconds,
-        [unpack_sub_chunk, replica_2_9, internal],
-        fun() -> ar_mine_randomx:exor_sub_chunk(SubChunk, Slice) end),
+    UnpackedSubChunk = unpack_one_sub_chunk(RewardAddr, AbsoluteEndOffset,
+                                            SubChunkStartOffset, SubChunk),
     unpack_replica_2_9_sub_chunks(RewardAddr, AbsoluteEndOffset,
                                   SubChunkStartOffset + ?SUB_CHUNK_SIZE, SubChunks,
                                   [UnpackedSubChunk | UnpackedSubChunks]).
 
+%% @doc Unpack the sub-chunks of a replica 2.9 chunk in parallel, one process
+%% per sub-chunk. Each sub-chunk needs its own entropy slice, and generating
+%% an entropy costs tens of milliseconds, so an external caller (solution
+%% preparation, a peer chunk read) spreads the work across the dirty CPU
+%% schedulers instead of paying for it serially.
+unpack_replica_2_9_sub_chunks_parallel(RewardAddr, AbsoluteEndOffset, SubChunks) ->
+    Parent = self(),
+    Indexed = lists:zip(SubChunks, lists:seq(0, length(SubChunks) - 1)),
+    Pids = [spawn(fun() ->
+        Result = try
+            {ok, unpack_one_sub_chunk(RewardAddr, AbsoluteEndOffset,
+                                      Index * ?SUB_CHUNK_SIZE, SubChunk)}
+        catch
+            Class:Reason:Stacktrace ->
+                {error, {Class, Reason, Stacktrace}}
+        end,
+        Parent ! {sub_chunk_unpacked, self(), Index, Result}
+    end) || {SubChunk, Index} <- Indexed],
+    collect_sub_chunks(Pids, []).
+
+collect_sub_chunks([], Results) ->
+    case [Error || {_Index, {error, Error}} <- Results] of
+        [FirstError | _] ->
+            {Class, Reason, Stacktrace} = FirstError,
+            erlang:raise(Class, Reason, Stacktrace);
+        [] ->
+            {ok, iolist_to_binary([Unpacked ||
+                {_Index, {ok, Unpacked}} <- lists:sort(Results)])}
+    end;
+collect_sub_chunks(Pids, Results) ->
+    receive
+        {sub_chunk_unpacked, Pid, Index, Result} ->
+            collect_sub_chunks(lists:delete(Pid, Pids), [{Index, Result} | Results])
+    end.
+
+unpack_one_sub_chunk(RewardAddr, AbsoluteEndOffset, SubChunkStartOffset, SubChunk) ->
+    Slice = arweave_entropy:generate_slice(RewardAddr, AbsoluteEndOffset, SubChunkStartOffset),
+    prometheus_histogram:observe_duration(
+        packing_duration_milliseconds,
+        [unpack_sub_chunk, replica_2_9, internal],
+        fun() -> ar_mine_randomx:exor_sub_chunk(SubChunk, Slice) end).
+
 unpack({replica_2_9, RewardAddr} = Packing, AbsoluteEndOffset,
-       _TXRoot, Chunk, ChunkSize, _PackingState, _External) ->
+       _TXRoot, Chunk, ChunkSize, _PackingState, External) ->
     case validate_chunk_size(Packing, Chunk, ChunkSize) of
         {error, Reason} ->
             ?LOG_ERROR([{event, unpack_chunk_size_error}, {error, Reason},
@@ -506,8 +545,11 @@ unpack({replica_2_9, RewardAddr} = Packing, AbsoluteEndOffset,
             {error, Reason};
         {ok, PackedSize} ->
             SubChunks = get_sub_chunks(Chunk),
-            case unpack_replica_2_9_sub_chunks(RewardAddr, AbsoluteEndOffset,
-                                               SubChunks) of
+            Unpack = case External of
+                external -> fun unpack_replica_2_9_sub_chunks_parallel/3;
+                internal -> fun unpack_replica_2_9_sub_chunks/3
+            end,
+            case Unpack(RewardAddr, AbsoluteEndOffset, SubChunks) of
                 {ok, Unpacked} ->
                     case ar_packing_server:unpad_chunk(Packing, Unpacked,
                                                        ChunkSize, PackedSize) of

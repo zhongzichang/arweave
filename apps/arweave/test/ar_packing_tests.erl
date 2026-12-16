@@ -36,6 +36,7 @@ packing_test_() ->
       fun test_invalid_pad/0,
       fun test_request_repack/0,
       fun test_request_unpack/0,
+      fun test_replica_2_9_chunk/0,
       fun test_unpacked_padded_chunk_size/0]}.
 
 setup() ->
@@ -435,6 +436,42 @@ test_request_unpack() ->
                 {unpack_error, InvalidPaddingRef,
                     {{spora_2_6, RewardAddress}, Spora26Data, _, _, _},
                     invalid_padding},
+                Result
+            )
+        end,
+        ?REQUEST_UNPACK_TIMEOUT
+    ).
+
+%% @doc Pack a full chunk as replica 2.9 and unpack it through both the
+%% external (parallel sub-chunk) and internal (sequential) unpack paths.
+test_replica_2_9_chunk() ->
+    UnpackedData = ar_test_util:load_fixture("ar_packing_tests/unpacked.256kb"),
+    RewardAddress = ar_test_util:load_fixture("ar_packing_tests/address.bin"),
+    TXRoot = arweave_lib_util:decode(?ENCODED_TX_ROOT),
+    ChunkSize = byte_size(UnpackedData),
+    {ok, Packed} = ar_packing_server:pack(
+        {replica_2_9, RewardAddress}, ?CHUNK_OFFSET, TXRoot, UnpackedData),
+    %% unpack/5 is the public entry point and fans the sub-chunks out in
+    %% parallel (the solution preparation path).
+    ?assertEqual({ok, UnpackedData}, ar_packing_server:unpack(
+            {replica_2_9, RewardAddress}, ?CHUNK_OFFSET, TXRoot, Packed,
+            ChunkSize)),
+    %% request_unpack runs on a packing worker and keeps the sequential
+    %% sub-chunk fold (the path used when packing reserved chunks).
+    Ref = make_ref(),
+    ok = ar_packing_server:request_unpack(Ref, {
+        {replica_2_9, RewardAddress},
+        Packed,
+        ?CHUNK_OFFSET,
+        TXRoot,
+        ChunkSize
+    }),
+    ok = ar_test_await:with_packing_reply(
+        Ref,
+        fun(Result) ->
+            ?assertMatch(
+                {unpacked, Ref, {{replica_2_9, RewardAddress}, UnpackedData,
+                    _, _, _}},
                 Result
             )
         end,
